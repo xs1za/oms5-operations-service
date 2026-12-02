@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     service_client_id: str = "OMS5"
     service_client_secret: str = ""
     oms2_service_secret: str = ""
+    oms5_internal_service_secret: str = ""
     database_url: str = "postgresql://oms5:oms5@oms5-postgres:5432/oms5"
     enable_funnel_outbox: str = "true"
     funnel_outbox_batch_size: int = 100

@@ -192,13 +192,15 @@ class OperationalApiTest(unittest.TestCase):
 
     def test_object_must_be_division_child_or_autonomous(self):
         now = datetime.now(timezone.utc)
+        principal = {"user_id": str(uuid4()), "roles": ["manager"], "type": "user"}
         with self.assertRaises(HTTPException) as context:
             self.api.create_client(
                 self.api.ClientCreate(
                     name="Invalid",
                     client_type_code="object",
                     parent_client_id=self.head_id,
-                )
+                ),
+                principal=principal,
             )
         self.assertEqual(context.exception.status_code, 422)
         self.assertEqual(context.exception.detail["code"], "invalid_parent_type")
@@ -224,6 +226,7 @@ class OperationalApiTest(unittest.TestCase):
         self.assertNotIn("responded_at", offer)
         self.assertIn("token", offer)
         self.assertIn("public_url", offer)
+        self.assertTrue(offer["public_url"].startswith("/public/shift-offers/"))
         self.assertTrue(offer["expires_at"].endswith("Z"))
 
         campaign = result["campaign"]
@@ -235,6 +238,7 @@ class OperationalApiTest(unittest.TestCase):
     def test_client_hierarchy_is_limited_to_three_levels(self):
         deep_id = str(uuid4())
         now = datetime.now(timezone.utc)
+        principal = {"user_id": str(uuid4()), "roles": ["manager"], "type": "user"}
         self.storage.create_client({"id": deep_id, "name": "Deep", "external_id": None, "client_type_code": "object", "parent_client_id": self.division_id, "created_at": now})
         try:
             with self.assertRaises(HTTPException) as context:
@@ -243,7 +247,8 @@ class OperationalApiTest(unittest.TestCase):
                         name="Too Deep",
                         client_type_code="object",
                         parent_client_id=deep_id,
-                    )
+                    ),
+                    principal=principal,
                 )
             self.assertEqual(context.exception.status_code, 422)
         finally:

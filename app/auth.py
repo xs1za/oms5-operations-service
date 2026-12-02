@@ -79,3 +79,13 @@ def require_service_token(x_service_token: str | None = Header(default=None, ali
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "service_token_required", "message": "A valid service token is required"},
         )
+
+
+def require_internal_token(x_service_token: str | None = Header(default=None, alias="X-Service-Token")) -> None:
+    """Internal endpoint guard for OMS3 -> OMS5 report reads and maintenance."""
+    expected = settings.oms5_internal_service_secret
+    if not expected or x_service_token != expected:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "internal_service_token_required", "message": "A valid internal service token is required"},
+        )

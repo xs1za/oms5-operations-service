@@ -47,7 +47,7 @@
 
 ## Доступ
 
-Защищенные операции оператора проверяют Bearer-токен через OMS1 и требуют роль manager, supervisor или administrator. Внешний пользователь создает смены только в рамках своей организации. Внутренняя синхронизация /performers/sync и чтение проекции исполнителя через GET /performers/by-person/{person_id} и GET /performers/{performer_id} требуют X-Service-Token от OMS2.
+Защищенные операции оператора проверяют Bearer-токен через OMS1 и требуют роль manager, supervisor или administrator. Это относится к созданию клиентов, смен, переходу статусов, кампаниям предложений, табелям и `GET /operations/summary`. Внешний пользователь создает смены только в рамках своей организации. Внутренняя синхронизация /performers/sync и чтение проекции исполнителя через GET /performers/by-person/{person_id} и GET /performers/{performer_id} требуют X-Service-Token от OMS2. Internal endpoints `/internal/shifts` и `/internal/shifts/auto-close-unfilled` требуют X-Service-Token со значением `OMS5_INTERNAL_SERVICE_SECRET`.
 
 ## Статусы смены
 
@@ -248,7 +248,7 @@ Content-Type: application/json
 }
 ```
 
-Правило MVP:
+Ответ кампании содержит `token` и относительный `public_url` вида `/public/shift-offers/{token}`. Правило MVP:
 
 ```text
 first accepted wins
@@ -393,6 +393,7 @@ Consumer-ы должны выполнять идемпотентность по 
 | `SERVICE_NAME` | `OMS5` | Имя сервиса |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka.oms.svc.cluster.local:9092` | Kafka bootstrap servers |
 | `DATABASE_URL` | `postgresql://oms5:oms5@oms5-postgres:5432/oms5` | PostgreSQL connection string; в Kubernetes передается через Secret |
+| `OMS5_INTERNAL_SERVICE_SECRET` | _нет_ | Секрет для `X-Service-Token` на `/internal/shifts` и `/internal/shifts/auto-close-unfilled` |
 | `ENABLE_FUNNEL_OUTBOX` | `true` | Включает фоновый publisher; `0`, `false` и `no` отключают его |
 | `FUNNEL_OUTBOX_BATCH_SIZE` | `100` | Размер пакета outbox |
 | `FUNNEL_OUTBOX_POLL_INTERVAL` | `1.0` | Интервал опроса outbox в секундах |

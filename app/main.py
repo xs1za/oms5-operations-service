@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 from threading import Thread
 
-from app.auth import OPS_ROLES, principal_person_id, require_operator, require_principal, require_service_token
+from app.auth import OPS_ROLES, principal_person_id, require_internal_token, require_operator, require_principal, require_service_token
 from app.funnel_outbox import enqueue_fact, funnel_outbox_enabled, run_funnel_outbox
 from app.healthcheck.router import router as healthcheck_router
 from app.kafka import publish_event
@@ -497,7 +497,7 @@ def token_hash(token: str) -> str:
 
 
 def public_offer_url(token: str) -> str:
-    return f"/shift-offers/{token}"
+    return f"/public/shift-offers/{token}"
 
 
 def reporting_period_close_datetime(starts_at: datetime) -> datetime:
@@ -574,7 +574,8 @@ def offer_availability(offer: dict, shift: dict) -> dict:
 
 
 @app.post("/clients", status_code=status.HTTP_201_CREATED)
-def create_client(payload: ClientCreate) -> dict:
+def create_client(payload: ClientCreate, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
     parent = payload.parent_client_id
     parent_row = None
     if parent is not None:
@@ -861,7 +862,8 @@ def decline_offer(token: str) -> dict:
 
 
 @app.post("/timesheets")
-def create_timesheet(payload: TimesheetCreate) -> dict:
+def create_timesheet(payload: TimesheetCreate, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
     if storage.get_shift(payload.shift_id) is None:
         raise HTTPException(status_code=404, detail="Shift not found")
     if storage.get_performer(payload.performer_id) is None:
@@ -876,6 +878,7 @@ def create_timesheet(payload: TimesheetCreate) -> dict:
 def list_internal_shifts(
     starts_at_from: datetime = Query(alias="startsAtFrom"),
     starts_at_to: datetime = Query(alias="startsAtTo"),
+    _internal: None = Depends(require_internal_token),
 ) -> list[dict]:
     starts_at_from = as_aware(starts_at_from).astimezone(timezone.utc)
     starts_at_to = as_aware(starts_at_to).astimezone(timezone.utc)
@@ -892,7 +895,7 @@ def list_internal_shifts(
 
 
 @app.post("/internal/shifts/auto-close-unfilled")
-def auto_close_unfilled_shifts() -> dict:
+def auto_close_unfilled_shifts(_internal: None = Depends(require_internal_token)) -> dict:
     closed, events = storage.auto_close_unfilled(utcnow())
     for event in events:
         shift = event["shift"]
@@ -916,5 +919,6 @@ def external_assignment_stats(principal: dict = Depends(require_principal)) -> d
 
 
 @app.get("/operations/summary")
-def summary() -> dict:
+def summary(principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
     return storage.summary()
