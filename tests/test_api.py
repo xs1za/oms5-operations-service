@@ -261,6 +261,25 @@ class OperationalApiTest(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 401)
         self.assertEqual(context.exception.detail["code"], "service_token_required")
 
+    def test_performer_sync_uses_person_id_only(self):
+        person_id = int(uuid4().int % 1000000000) + 1
+        payload = self.api.PerformerSync(
+            person_id=str(person_id),
+            display_name="Synced Performer",
+            source_version=1,
+            engagement_type="gph",
+            engagement_type_validation_status="verified",
+            funnel_stage="PERFORMER_READY_NON_FOOD",
+            medical_book_status="non_food",
+        )
+        result = self.api.sync_performer(payload, _=None)
+        self.person_ids.append(person_id)
+        self.performer_ids.append(result["id"])
+        self.assertEqual(result["person_id"], str(person_id))
+        self.assertEqual(result["display_name"], "Synced Performer")
+        self.assertEqual(result["funnel_stage"], "PERFORMER_READY_NON_FOOD")
+        self.assertEqual(self.storage.get_performer_by_person_id(person_id)["id"], result["id"])
+
     def test_performer_read_endpoints_require_service_token(self):
         from fastapi.routing import APIRoute
 
