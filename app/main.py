@@ -168,7 +168,7 @@ class ClientCreate(BaseModel):
 
 
 class PerformerSync(BaseModel):
-    person_id: str | None = None
+    person_id: str
     display_name: str = Field(min_length=1, max_length=255)
     email: str | None = None
     phone: str | None = None
@@ -183,14 +183,11 @@ class PerformerSync(BaseModel):
     first_shift_completed_at: datetime | None = None
     fifth_shift_completed_at: datetime | None = None
 
-    # Legacy field kept only for the staged deployment window; person_id wins.
-    employee_id: str | None = None
-
-    @field_validator("person_id", "employee_id", mode="before")
+    @field_validator("person_id", mode="before")
     @classmethod
     def normalize_identifier(cls, value):
         if value is None:
-            return None
+            raise ValueError("person_id is required")
         if isinstance(value, float) or isinstance(value, bool):
             raise ValueError("identifier must be a decimal string")
         if isinstance(value, int):
@@ -234,14 +231,8 @@ class PerformerSync(BaseModel):
 
 
 def resolve_performer_person_id(payload: PerformerSync) -> int:
-    raw = payload.person_id if payload.person_id is not None else payload.employee_id
-    if raw is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"code": "validation_error", "message": "person_id is required"},
-        )
     try:
-        person_id = int(raw)
+        person_id = int(payload.person_id)
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -252,12 +243,6 @@ def resolve_performer_person_id(payload: PerformerSync) -> int:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"code": "validation_error", "message": "person_id must be positive"},
         )
-    if payload.person_id is not None and payload.employee_id is not None:
-        if int(payload.employee_id) != person_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "person_id_conflict", "message": "person_id and legacy employee_id disagree"},
-            )
     return person_id
 
 class ShiftCreate(BaseModel):
