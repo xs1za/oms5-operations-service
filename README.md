@@ -47,7 +47,7 @@
 
 ## Доступ
 
-Защищенные операции оператора проверяют Bearer-токен локально: OMS5 скачивает JWKS OMS1 по `GET /.well-known/jwks.json`, кэширует public keys по `kid` и проверяет RS256-подпись и claims `iss=urn:it-spectr:oms1`, `aud=oms-api`, `typ=user`, `exp`, `uid`, `roles` и `scopes`. На каждый пользовательский запрос OMS1 не вызывается. При холодном кэше и недоступном OMS1 возвращается `503 auth_keys_unavailable`; при известном закэшированном `kid` запрос продолжает работать во время отказа issuer-а. Требуется роль manager, supervisor или administrator. Это относится к созданию клиентов, смен, переходу статусов, кампаниям предложений, табелям и `GET /operations/summary`. Внешний пользователь создает смены только в рамках своей организации. Внутренняя синхронизация /performers/sync и чтение проекции исполнителя через GET /performers/by-person/{person_id} и GET /performers/{performer_id} требуют X-Service-Token от OMS2. Internal endpoints `/internal/shifts` и `/internal/shifts/auto-close-unfilled` требуют X-Service-Token со значением `OMS5_INTERNAL_SERVICE_SECRET`. Service-token guards не используют пользовательский JWT и проверяются отдельно.
+Защищенные операции оператора проверяют Bearer-токен локально: OMS5 скачивает JWKS OMS1 по `GET /.well-known/jwks.json`, кэширует public keys по `kid` и проверяет RS256-подпись и claims `iss=urn:it-spectr:oms1`, `aud=oms-api`, `typ=user`, `exp`, `uid`, `roles` и `scopes`. На каждый пользовательский запрос OMS1 не вызывается. При холодном кэше и недоступном OMS1 возвращается `503 auth_keys_unavailable`; при известном закэшированном `kid` запрос продолжает работать во время отказа issuer-а. Требуется роль manager, supervisor или administrator. Это относится к созданию клиентов, смен, переходу статусов, кампаниям предложений, табелям и `GET /operations/summary`. Внешний пользователь создает смены только в рамках своей организации. Публичное чтение проекции `GET /v1/performers/{performerId}` требует одновременно пользовательский Bearer JWT и `X-Service-Token` от OMS2. Внутренние `POST /internal/performers/sync` и `GET /internal/performers/by-person/{person_id}` требуют только `X-Service-Token` и не маршрутизируются через API host. Internal endpoints `/internal/shifts` и `/internal/shifts/auto-close-unfilled` требуют `X-Service-Token` со значением `OMS5_INTERNAL_SERVICE_SECRET`. Service-token guards не используют пользовательский JWT и проверяются отдельно.
 
 ## Статусы смены
 
@@ -205,7 +205,7 @@ Content-Type: application/json
 
 ### Синхронизировать исполнителя
 
-OMS5 получает профиль из topic people.performer.v1. POST /performers/sync оставлен для внутренней синхронизации.
+OMS5 получает профиль из topic people.performer.v1. POST /internal/performers/sync оставлен для внутренней синхронизации.
 
 Пример тела:
 
@@ -223,13 +223,14 @@ OMS5 получает профиль из topic people.performer.v1. POST /perfo
 }
 ```
 
-Поля проекции nullable для старых записей. Прочитать профиль можно по person_id или performer_id. Оба GET внутренние: запрос должен содержать заголовок `X-Service-Token` со значением `OMS2_SERVICE_SECRET`.
+Поля проекции nullable для старых записей. Внутреннее чтение по person_id доступно через `GET /internal/performers/by-person/{person_id}` и требует только `X-Service-Token` со значением `OMS2_SERVICE_SECRET`. Публичное чтение `GET /v1/performers/{performerId}` требует одновременно пользовательский Bearer JWT и `X-Service-Token`.
 
 ```http
-GET /performers/by-person/{person_id}
+GET /internal/performers/by-person/{person_id}
 X-Service-Token: service token
 
-GET /performers/{performer_id}
+GET /v1/performers/{performer_id}
+Authorization: Bearer user JWT
 X-Service-Token: service token
 ```
 

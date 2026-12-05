@@ -22,11 +22,11 @@ class OperationsOpenApiContractTest(unittest.TestCase):
         self.assertNotIn("servers", self.spec)
         self.assertEqual(self.spec["x-oms-service"], "OMS5")
 
-    def test_public_families_are_present(self):
+    def test_expected_paths_are_present(self):
         paths = set(self.spec["paths"])
         expected = {
-            "/v1/performers/sync",
-            "/v1/performers/by-person/{personId}",
+            "/internal/performers/sync",
+            "/internal/performers/by-person/{personId}",
             "/v1/performers/{performerId}",
             "/v1/shifts",
             "/v1/shifts/{shiftId}/transition",
@@ -45,9 +45,15 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             {"/v1/operations/summary"},
         )
 
-    def test_internal_and_external_paths_are_excluded(self):
+    def test_internal_and_external_paths_are_marked(self):
         for path in self.spec["paths"]:
-            self.assertNotIn("/internal/", path)
+            if "/internal/" in path:
+                self.assertEqual(
+                    self.spec["paths"][path][next(iter(self.spec["paths"][path]))]["x-oms-plane"],
+                    "internal",
+                    path,
+                )
+                continue
             self.assertNotIn("/external/", path)
             self.assertNotIn("/public/", path)
         serialized = SPEC_PATH.read_text(encoding="utf-8")
@@ -59,7 +65,7 @@ class OperationsOpenApiContractTest(unittest.TestCase):
         for (method, path), operation in self.operations.items():
             self.assertEqual(operation["x-oms-owner"], "OMS5", path)
             self.assertIn(operation["x-oms-api-family"], FAMILIES, path)
-            self.assertIn(operation["x-oms-plane"], {"public", "ops"}, path)
+            self.assertIn(operation["x-oms-plane"], {"public", "ops", "internal"}, path)
             operation_id = operation["operationId"]
             self.assertTrue(operation_id.startswith("oms5"), operation_id)
             self.assertNotIn(operation_id, operation_ids, operation_id)
@@ -113,12 +119,20 @@ class OperationsOpenApiContractTest(unittest.TestCase):
                 node = node[part]
             self.assertIsInstance(node, dict, ref)
 
-    def test_service_token_routes_remain_service_only(self):
+    def test_internal_performer_routes_remain_service_only(self):
         for (method, path), operation in self.operations.items():
-            if not path.startswith("/v1/performers/"):
+            if not path.startswith("/internal/performers/"):
                 continue
             self.assertEqual(operation["x-auth-mode"], "service_only", path)
-            self.assertEqual(operation["security"], [{"serviceTokenAuth": []}])
+            self.assertEqual(operation["security"], [{"serviceTokenAuth": []}], path)
+
+    def test_public_performer_route_requires_user_and_service_token(self):
+        operation = self.operations[("get", "/v1/performers/{performerId}")]
+        self.assertEqual(operation["x-auth-mode"], "user_jwt_and_service_token")
+        self.assertEqual(
+            operation["security"],
+            [{"bearerAuth": [], "serviceTokenAuth": []}],
+        )
 
 
 if __name__ == "__main__":

@@ -2,8 +2,9 @@ openapi: 3.1.0
 info:
   title: OMS5 Operations API
   version: 1.0.0
-  description: OMS5-owned фрагмент Operations API. Содержит public-семейства Performers, Scheduling, Clients, Timesheets и
-    Ops-операцию Operations. Internal и unclassified external paths в фрагмент не входят.
+  description: OMS5-owned фрагмент Operations API. Содержит public-семейства Performers, Scheduling, Clients, Timesheets,
+    Ops-операцию Operations и помеченные internal performer paths. Internal и unclassified external paths не входят в public
+    и ops bundles.
 x-oms-service: OMS5
 tags:
 - name: performers
@@ -17,7 +18,7 @@ tags:
 - name: operations
   description: Операторская сводка OMS5.
 paths:
-  /v1/performers/sync:
+  /internal/performers/sync:
     post:
       operationId: oms5SyncPerformer
       summary: OMS5 sync performer projection from OMS2
@@ -67,14 +68,14 @@ paths:
       - performers
       x-oms-owner: OMS5
       x-oms-api-family: performers
-      x-oms-plane: public
+      x-oms-plane: internal
       x-auth-mode: service_only
-  /v1/performers/by-person/{personId}:
+  /internal/performers/by-person/{personId}:
     get:
       operationId: oms5GetPerformerByPerson
       summary: OMS5 get performer projection by person_id
       description: 'Внутренний endpoint для OMS2, OMS3 и отчётов. Service token передаётся в заголовке X-Service-Token, как
-        в POST /v1/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профили не возвращаются:
+        в POST /internal/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профили не возвращаются:
         поиск идёт по merged_into_performer_id IS NULL.'
       security:
       - serviceTokenAuth: []
@@ -146,17 +147,18 @@ paths:
       - performers
       x-oms-owner: OMS5
       x-oms-api-family: performers
-      x-oms-plane: public
+      x-oms-plane: internal
       x-auth-mode: service_only
   /v1/performers/{performerId}:
     get:
       operationId: oms5GetPerformer
       summary: OMS5 get performer projection by performer_id
-      description: Внутренний endpoint для OMS2, OMS3 и отчётов. Service token передаётся в заголовке X-Service-Token, как
-        в POST /v1/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профиль возвращается
-        с заполненным merged_into_performer_id.
+      description: 'Публичное чтение операционной проекции исполнителя OMS5. Требует одновременно пользовательский Bearer
+        JWT OMS1 и service token OMS2 в заголовке X-Service-Token. Возвращает полную проекцию исполнителя, включая email и телефон.
+        Merged-профиль возвращается с заполненным merged_into_performer_id.'
       security:
-      - serviceTokenAuth: []
+      - bearerAuth: []
+        serviceTokenAuth: []
       parameters:
       - name: performerId
         in: path
@@ -227,7 +229,7 @@ paths:
       x-oms-owner: OMS5
       x-oms-api-family: performers
       x-oms-plane: public
-      x-auth-mode: service_only
+      x-auth-mode: user_jwt_and_service_token
   /v1/shifts:
     post:
       operationId: oms5CreateShift
