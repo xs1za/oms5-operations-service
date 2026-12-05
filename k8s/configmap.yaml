@@ -8,5 +8,8 @@ data:
   ROOT_PATH: /oms5
   KAFKA_BOOTSTRAP_SERVERS: kafka.oms.svc.cluster.local:9092
   OMS1_AUTH_BASE_URL: http://oms1.oms.svc.cluster.local
+  OMS1_JWKS_URL: http://oms1.oms.svc.cluster.local/.well-known/jwks.json
+  JWT_ISSUER: urn:it-spectr:oms1
+  JWT_AUDIENCE: oms-api
   SERVICE_CLIENT_ID: OMS5
   ENABLE_FUNNEL_OUTBOX: "true"

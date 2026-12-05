@@ -21,7 +21,7 @@
 - Предложения только исполнителям с подтверждённым типом и готовой стадией.
 - Транзакционный outbox публикует факты назначения и завершения в Kafka с повторной отправкой.
 - Табели и сводка по операционным данным.
-- Проверка пользовательских токенов через OMS1 и ролевой доступ к операциям операторов.
+- Проверка пользовательских токенов локально по JWKS OMS1 и ролевой доступ к операциям операторов.
 
 ## Технологии
 
@@ -47,7 +47,7 @@
 
 ## Доступ
 
-Защищенные операции оператора проверяют Bearer-токен через OMS1 и требуют роль manager, supervisor или administrator. Это относится к созданию клиентов, смен, переходу статусов, кампаниям предложений, табелям и `GET /operations/summary`. Внешний пользователь создает смены только в рамках своей организации. Внутренняя синхронизация /performers/sync и чтение проекции исполнителя через GET /performers/by-person/{person_id} и GET /performers/{performer_id} требуют X-Service-Token от OMS2. Internal endpoints `/internal/shifts` и `/internal/shifts/auto-close-unfilled` требуют X-Service-Token со значением `OMS5_INTERNAL_SERVICE_SECRET`.
+Защищенные операции оператора проверяют Bearer-токен локально: OMS5 скачивает JWKS OMS1 по `GET /.well-known/jwks.json`, кэширует public keys по `kid` и проверяет RS256-подпись и claims `iss=urn:it-spectr:oms1`, `aud=oms-api`, `typ=user`, `exp`, `uid`, `roles` и `scopes`. На каждый пользовательский запрос OMS1 не вызывается. При холодном кэше и недоступном OMS1 возвращается `503 auth_keys_unavailable`; при известном закэшированном `kid` запрос продолжает работать во время отказа issuer-а. Требуется роль manager, supervisor или administrator. Это относится к созданию клиентов, смен, переходу статусов, кампаниям предложений, табелям и `GET /operations/summary`. Внешний пользователь создает смены только в рамках своей организации. Внутренняя синхронизация /performers/sync и чтение проекции исполнителя через GET /performers/by-person/{person_id} и GET /performers/{performer_id} требуют X-Service-Token от OMS2. Internal endpoints `/internal/shifts` и `/internal/shifts/auto-close-unfilled` требуют X-Service-Token со значением `OMS5_INTERNAL_SERVICE_SECRET`. Service-token guards не используют пользовательский JWT и проверяются отдельно.
 
 ## Статусы смены
 
@@ -393,6 +393,11 @@ Consumer-ы должны выполнять идемпотентность по 
 | `SERVICE_NAME` | `OMS5` | Имя сервиса |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka.oms.svc.cluster.local:9092` | Kafka bootstrap servers |
 | `DATABASE_URL` | `postgresql://oms5:oms5@oms5-postgres:5432/oms5` | PostgreSQL connection string; в Kubernetes передается через Secret |
+| `OMS1_AUTH_BASE_URL` | `http://oms1.oms.svc.cluster.local` | Базовый URL OMS1; из него строится JWKS URL, если не задан `OMS1_JWKS_URL` |
+| `OMS1_JWKS_URL` | `<OMS1_AUTH_BASE_URL>/.well-known/jwks.json` | JWKS endpoint OMS1 для локальной проверки RS256 user JWT |
+| `JWT_ISSUER` | `urn:it-spectr:oms1` | Ожидаемый `iss` пользовательского токена |
+| `JWT_AUDIENCE` | `oms-api` | Ожидаемый `aud` пользовательского токена |
+| `JWKS_CACHE_TTL_SECONDS` | `300` | Срок кэширования public keys OMS1 |
 | `OMS5_INTERNAL_SERVICE_SECRET` | _нет_ | Секрет для `X-Service-Token` на `/internal/shifts` и `/internal/shifts/auto-close-unfilled` |
 | `ENABLE_FUNNEL_OUTBOX` | `true` | Включает фоновый publisher; `0`, `false` и `no` отключают его |
 | `FUNNEL_OUTBOX_BATCH_SIZE` | `100` | Размер пакета outbox |

@@ -6,6 +6,12 @@ class Settings(BaseSettings):
     root_path: str = ""
     kafka_bootstrap_servers: str = "kafka.oms.svc.cluster.local:9092"
     oms1_auth_base_url: str = "http://oms1.oms.svc.cluster.local"
+    oms1_jwks_url: str = ""
+    jwt_issuer: str = "urn:it-spectr:oms1"
+    jwt_audience: str = "oms-api"
+    jwt_leeway_seconds: int = 30
+    jwks_cache_ttl_seconds: int = 300
+    jwks_timeout_seconds: float = 5.0
     service_client_id: str = "OMS5"
     service_client_secret: str = ""
     oms2_service_secret: str = ""
