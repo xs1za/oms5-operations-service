@@ -1,0 +1,1531 @@
+openapi: 3.1.0
+info:
+  title: OMS5 Operations API
+  version: 1.0.0
+  description: OMS5-owned фрагмент Operations API. Содержит public-семейства Performers, Scheduling, Clients, Timesheets,
+    Ops-операцию Operations и помеченные internal performer paths. Internal и unclassified external paths не входят в public
+    и ops bundles.
+x-oms-service: OMS5
+tags:
+- name: performers
+  description: Операционная проекция исполнителя OMS5.
+- name: scheduling
+  description: Смены и предложения смен.
+- name: clients
+  description: Оргструктура клиентов OMS5.
+- name: timesheets
+  description: Табели.
+- name: operations
+  description: Операторская сводка OMS5.
+paths:
+  /internal/performers/sync:
+    post:
+      operationId: oms5SyncPerformer
+      summary: OMS5 sync performer projection from OMS2
+      security:
+      - serviceTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PerformerSync'
+            example:
+              person_id: '1042'
+              display_name: Анна Сергеевна Иванова
+              email: anna@example.test
+              phone: '+375291234567'
+              status: active
+              engagement_type: self_employed
+              engagement_type_validation_status: verified
+              funnel_stage: PERFORMER_READY_NON_FOOD
+              medical_book_status: non_food
+              completed_shifts_count: 3
+              first_booked_at: '2026-10-20T08:00:00Z'
+              first_shift_completed_at: '2026-10-21T18:00:00Z'
+              fifth_shift_completed_at: null
+              source_version: 3
+      responses:
+        '200':
+          description: Проекция создана или обновлена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Performer'
+        '401':
+          description: Нет или неверный service token (service_token_required)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      description: Внутренний reconciliation endpoint. Требует service token OMS2 в заголовке X-Service-Token. Принимает стабильный
+        person_id (десятичная строка BIGINT) и source_version. Повтор той же или более старой версии не меняет проекцию.
+      tags:
+      - performers
+      x-oms-owner: OMS5
+      x-oms-api-family: performers
+      x-oms-plane: internal
+      x-auth-mode: service_only
+  /internal/performers/by-person/{personId}:
+    get:
+      operationId: oms5GetPerformerByPerson
+      summary: OMS5 get performer projection by person_id
+      description: 'Внутренний endpoint для OMS2, OMS3 и отчётов. Service token передаётся в заголовке X-Service-Token, как
+        в POST /internal/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профили не возвращаются:
+        поиск идёт по merged_into_performer_id IS NULL.'
+      security:
+      - serviceTokenAuth: []
+      parameters:
+      - name: personId
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PersonId'
+        description: Идентификатор персоны OMS2. Формат и сериализация заданы схемой PersonId.
+      responses:
+        '200':
+          description: Проекция исполнителя
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Performer'
+              example:
+                id: 63c55740-a965-40c6-b699-a65ef887bcf1
+                person_id: '1042'
+                display_name: Анна Сергеевна Иванова
+                email: anna@example.test
+                phone: '+375291234567'
+                status: active
+                source_version: 3
+                synced_at: '2026-10-21T18:05:00Z'
+                engagement_type: self_employed
+                engagement_type_validation_status: verified
+                funnel_stage: PERFORMER_READY_NON_FOOD
+                medical_book_status: non_food
+                completed_shifts_count: 3
+                first_booked_at: '2026-10-20T08:00:00Z'
+                first_shift_completed_at: '2026-10-21T18:00:00Z'
+                fifth_shift_completed_at: null
+                merged_into_performer_id: null
+        '401':
+          description: Нет или неверный service token (service_token_required)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: service_token_required
+                  message: A valid service token is required
+        '404':
+          description: Исполнитель не найден (performer_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: performer_not_found
+                  message: Performer not found
+        '422':
+          description: person_id не является десятичной строкой (validation_error)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: validation_error
+                  message: person_id must be a decimal BIGINT string
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - performers
+      x-oms-owner: OMS5
+      x-oms-api-family: performers
+      x-oms-plane: internal
+      x-auth-mode: service_only
+  /v1/performers/{performerId}:
+    get:
+      operationId: oms5GetPerformer
+      summary: OMS5 get performer projection by performer_id
+      description: 'Публичное чтение операционной проекции исполнителя OMS5. Требует одновременно пользовательский Bearer
+        JWT OMS1 и service token OMS2 в заголовке X-Service-Token. Возвращает полную проекцию исполнителя, включая email и телефон.
+        Merged-профиль возвращается с заполненным merged_into_performer_id.'
+      security:
+      - bearerAuth: []
+        serviceTokenAuth: []
+      parameters:
+      - name: performerId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: UUID проекции исполнителя OMS5
+      responses:
+        '200':
+          description: Проекция исполнителя
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Performer'
+              example:
+                id: 63c55740-a965-40c6-b699-a65ef887bcf1
+                person_id: '1042'
+                display_name: Анна Сергеевна Иванова
+                email: anna@example.test
+                phone: '+375291234567'
+                status: active
+                source_version: 3
+                synced_at: '2026-10-21T18:05:00Z'
+                engagement_type: self_employed
+                engagement_type_validation_status: verified
+                funnel_stage: PERFORMER_READY_NON_FOOD
+                medical_book_status: non_food
+                completed_shifts_count: 3
+                first_booked_at: '2026-10-20T08:00:00Z'
+                first_shift_completed_at: '2026-10-21T18:00:00Z'
+                fifth_shift_completed_at: null
+                merged_into_performer_id: null
+        '401':
+          description: Нет или неверный service token (service_token_required)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: service_token_required
+                  message: A valid service token is required
+        '422':
+          description: Невалидный UUID в performerId (invalid_uuid_format)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: invalid_uuid_format
+                  message: performer_id must be a UUID string
+        '404':
+          description: Исполнитель с валидным UUID не найден (performer_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                detail:
+                  code: performer_not_found
+                  message: Performer not found
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - performers
+      x-oms-owner: OMS5
+      x-oms-api-family: performers
+      x-oms-plane: public
+      x-auth-mode: user_jwt_and_service_token
+  /v1/shifts:
+    post:
+      operationId: oms5CreateShift
+      summary: OMS5 create shift
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShiftCreate'
+            example:
+              client_id: 3f6e2890-f24e-48e3-9034-c81f64716ebd
+              starts_at: '2026-11-01T09:00:00Z'
+              ends_at: '2026-11-01T17:00:00Z'
+              location: Минск, объект 12
+              required_performers_count: 1
+      responses:
+        '201':
+          description: Смена создана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shift'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Роль или область организации не разрешены
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      description: 'Создаёт смену. Автор берётся из проверенного JWT, поля created_by_* в теле отсутствуют и отклоняются.
+        Для внешнего пользователя client_id обязан быть object в поддереве organization_id из токена, иначе 403 organization_scope_violation.
+
+
+        Access: manager, supervisor or administrator. An external_user may create a shift only for a client inside the organization
+        from the token.'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      - external_user
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+  /v1/shifts/{shiftId}/transition:
+    post:
+      operationId: oms5TransitionShift
+      summary: OMS5 transition shift status
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShiftTransition'
+            example:
+              new_status: A10_CONFIRM
+              reason: confirmed by manager
+      responses:
+        '200':
+          description: Shift transitioned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShiftTransitionResult'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+  /v1/shifts/{shiftId}/history:
+    get:
+      operationId: oms5GetShiftHistory
+      summary: OMS5 get shift status history
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Shift status history
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ShiftStatusHistory'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: anonymous
+  /v1/shifts/{shiftId}/offer-campaigns:
+    post:
+      operationId: oms5CreateOfferCampaign
+      summary: OMS5 create shift offer campaign
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfferCampaignCreate'
+            example:
+              performer_ids:
+              - 63c55740-a965-40c6-b699-a65ef887bcf1
+              - 5e23893c-1a35-4956-b1b8-38c231ed9e5c
+      responses:
+        '200':
+          description: Offer campaign created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfferCampaignResult'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: self_assignment_not_allowed, performer_inactive, performer_merged, performer_not_ready, offer_lost,
+            offer_unavailable или offer_campaign_conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+      description: Создаёт кампанию и офферы для активных канонических профилей. Автор берётся из JWT. Совпадение actor.person_id
+        с performer.person_id отклоняет всю кампанию с 409 self_assignment_not_allowed без создания записей и событий. Merged
+        и неактивные профили отклоняются.
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+  /v1/shift-offers/{token}:
+    get:
+      operationId: oms5GetShiftOffer
+      summary: OMS5 get public shift offer
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Public offer details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicOffer'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      security: []
+      x-auth-mode: capability_token
+      description: 'Анонимная операция. Bearer JWT не требуется: capability credential передаётся в path parameter `token`
+        и даёт доступ только к этому предложению смены. Срок жизни и одноразовость токена определяет существующая реализация
+        OMS5.'
+  /v1/shift-offers/{token}/viewed:
+    post:
+      operationId: oms5MarkShiftOfferViewed
+      summary: OMS5 mark public shift offer viewed
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Offer view logged
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfferAvailability'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      security: []
+      x-auth-mode: capability_token
+      description: 'Анонимная операция. Bearer JWT не требуется: capability credential передаётся в path parameter `token`
+        и даёт доступ только к этому предложению смены. Срок жизни и одноразовость токена определяет существующая реализация
+        OMS5.'
+  /v1/shift-offers/{token}/accept:
+    post:
+      operationId: oms5AcceptShiftOffer
+      summary: OMS5 accept public shift offer
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Offer accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfferAcceptResult'
+              example:
+                offer:
+                  id: b2626b8c-464c-4d18-912d-40844d510f4d
+                  status: won
+                assignment:
+                  id: 0d7a4e21-3f6b-4c58-9a2e-6b1d8f0a7c34
+                  shift_id: 69ee99cb-df7e-4a16-a613-5b9903fa74d5
+                  performer_id: 63c55740-a965-40c6-b699-a65ef887bcf1
+                  status: assigned
+                  engagement_type: self_employed
+                  assigned_at: '2026-11-01T09:05:00Z'
+                shift:
+                  id: 69ee99cb-df7e-4a16-a613-5b9903fa74d5
+                  status: A30_CHOICE
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      security: []
+      x-auth-mode: capability_token
+      description: 'Анонимная операция. Bearer JWT не требуется: capability credential передаётся в path parameter `token`
+        и даёт доступ только к этому предложению смены. Срок жизни и одноразовость токена определяет существующая реализация
+        OMS5.'
+  /v1/shift-offers/{token}/decline:
+    post:
+      operationId: oms5DeclineShiftOffer
+      summary: OMS5 decline public shift offer
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Offer declined
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublicOffer'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      security: []
+      x-auth-mode: capability_token
+      description: 'Анонимная операция. Bearer JWT не требуется: capability credential передаётся в path parameter `token`
+        и даёт доступ только к этому предложению смены. Срок жизни и одноразовость токена определяет существующая реализация
+        OMS5.'
+  /v1/clients:
+    post:
+      operationId: oms5CreateClient
+      summary: OMS5 create client node
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClientCreate'
+            example:
+              name: КлиентРФ1 Магазин Москва 1
+              external_id: QA-STORE-RF-02-01
+              client_type_code: object
+              parent_client_id: 6f1d0e64-6f8c-5a1e-9d0f-1b2c3d4e5f60
+              address: г. Москва, ул. Тверская, д. 17
+              country_code: RU
+              timezone: Europe/Moscow
+              lon: 37.57729
+              lat: 55.771216
+      responses:
+        '201':
+          description: Узел клиента создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+      description: 'Создаёт узел оргструктуры: head → division → object. Глубина не больше трёх уровней, head без родителя,
+        division подчиняется head, object — division либо существует автономно. Магазин (object) хранит адрес, country_code,
+        timezone и координаты WGS84; shifts.client_id должен ссылаться только на object.'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      tags:
+      - clients
+      x-oms-owner: OMS5
+      x-oms-api-family: clients
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+  /v1/timesheets:
+    post:
+      operationId: oms5CreateTimesheet
+      summary: OMS5 create timesheet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TimesheetCreate'
+            example:
+              performer_id: perf_123
+              shift_id: shf_123
+              work_date: '2026-01-20'
+              hours: 8
+      responses:
+        '200':
+          description: Timesheet created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Timesheet'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      tags:
+      - timesheets
+      x-oms-owner: OMS5
+      x-oms-api-family: timesheets
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+  /v1/operations/summary:
+    get:
+      operationId: oms5OperationsSummary
+      summary: OMS5 operations summary
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: Operations summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationsSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: ops
+      x-auth-mode: operator_jwt
+components:
+  schemas:
+    ClientCreate:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        external_id:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+        client_type_code:
+          type: string
+          enum:
+          - head
+          - division
+          - object
+          default: head
+        parent_client_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        address:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        country_code:
+          type:
+          - string
+          - 'null'
+          pattern: ^[A-Za-z]{2}$
+        timezone:
+          type:
+          - string
+          - 'null'
+          maxLength: 64
+        lon:
+          type:
+          - number
+          - 'null'
+          minimum: -180
+          maximum: 180
+        lat:
+          type:
+          - number
+          - 'null'
+          minimum: -90
+          maximum: 90
+    Client:
+      allOf:
+      - $ref: '#/components/schemas/ClientCreate'
+      - type: object
+        required:
+        - id
+        - name
+        - client_type_code
+        - created_at
+        properties:
+          id:
+            type: string
+            format: uuid
+          created_at:
+            type: string
+            format: date-time
+    ShiftCreate:
+      type: object
+      required:
+      - client_id
+      - starts_at
+      - ends_at
+      additionalProperties: false
+      properties:
+        client_id:
+          type: string
+          minLength: 1
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        location:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+        required_performers_count:
+          type: integer
+          minimum: 1
+          maximum: 1
+          default: 1
+    Shift:
+      allOf:
+      - $ref: '#/components/schemas/ShiftCreate'
+      - type: object
+        required:
+        - id
+        - status
+        - created_at
+        - updated_at
+        properties:
+          id:
+            type: string
+          status:
+            $ref: '#/components/schemas/ShiftStatus'
+          assigned_performer_id:
+            type:
+            - string
+            - 'null'
+          close_reason:
+            type:
+            - string
+            - 'null'
+            enum:
+            - paid
+            - canceled
+            - failed
+            - deleted
+            - null
+          failure_reason:
+            type:
+            - string
+            - 'null'
+            enum:
+            - absence
+            - no_performer_found
+            - client_rejected
+            - timesheet_invalid
+            - manual_admin_decision
+            - null
+          auto_closed:
+            type: boolean
+          auto_close_reason:
+            type:
+            - string
+            - 'null'
+          created_at:
+            type: string
+            format: date-time
+          updated_at:
+            type: string
+            format: date-time
+          assigned_performer_person_id:
+            oneOf:
+            - $ref: '#/components/schemas/PersonId'
+            - type: 'null'
+          created_by_user_id:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          created_by_person_id:
+            oneOf:
+            - $ref: '#/components/schemas/PersonId'
+            - type: 'null'
+          created_by_display_name:
+            type:
+            - string
+            - 'null'
+            maxLength: 255
+    ShiftStatus:
+      type: string
+      enum:
+      - A00_DRAFT
+      - A10_CONFIRM
+      - A20_SOURCING
+      - A30_CHOICE
+      - A40_EXECUTION
+      - A50_VERIFY
+      - A60_SETTLE
+      - A70_CONFIRM
+      - A80_CLOSED
+      - A90_ARCHIVE
+    PerformerSync:
+      type: object
+      required:
+      - person_id
+      - display_name
+      - status
+      - engagement_type
+      - engagement_type_validation_status
+      - funnel_stage
+      - medical_book_status
+      - completed_shifts_count
+      - source_version
+      properties:
+        person_id:
+          $ref: '#/components/schemas/PersonId'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        email:
+          type:
+          - string
+          - 'null'
+          format: email
+        phone:
+          type:
+          - string
+          - 'null'
+        status:
+          type: string
+          enum:
+          - active
+          - inactive
+        source_version:
+          type: integer
+          minimum: 1
+        engagement_type:
+          $ref: '#/components/schemas/EngagementType'
+        engagement_type_validation_status:
+          $ref: '#/components/schemas/EngagementTypeValidationStatus'
+        funnel_stage:
+          $ref: '#/components/schemas/FunnelStage'
+        medical_book_status:
+          $ref: '#/components/schemas/MedicalBookStatus'
+        completed_shifts_count:
+          type: integer
+          minimum: 0
+        first_booked_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        first_shift_completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        fifth_shift_completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    Performer:
+      type: object
+      required:
+      - id
+      - person_id
+      - display_name
+      - status
+      - source_version
+      - synced_at
+      - engagement_type
+      - engagement_type_validation_status
+      - funnel_stage
+      - medical_book_status
+      - completed_shifts_count
+      properties:
+        id:
+          type: string
+          format: uuid
+        person_id:
+          $ref: '#/components/schemas/PersonId'
+        display_name:
+          type: string
+        email:
+          type:
+          - string
+          - 'null'
+        phone:
+          type:
+          - string
+          - 'null'
+        status:
+          type: string
+          enum:
+          - active
+          - inactive
+          - merged
+        source_version:
+          type: integer
+          minimum: 1
+        merged_into_performer_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        synced_at:
+          type: string
+          format: date-time
+        engagement_type:
+          type:
+          - string
+          - 'null'
+          enum:
+          - gph
+          - self_employed
+          - null
+          description: Снимок типа оформления; null допустим только для строк, созданных до обновления.
+        engagement_type_validation_status:
+          type:
+          - string
+          - 'null'
+          enum:
+          - pending
+          - verified
+          - rejected
+          - null
+        funnel_stage:
+          type:
+          - string
+          - 'null'
+          enum:
+          - PERFORMER_BLANK
+          - PERFORMER_PROFILE
+          - PERFORMER_DOCS_PENDING
+          - PERFORMER_READY_NON_MEDICAL
+          - PERFORMER_READY_NON_FOOD
+          - PERFORMER_READY_FOOD
+          - PERFORMER_BOOKED_SHIFT
+          - PERFORMER_FIRST_SHIFT_COMPLETED
+          - PERFORMER_FIFTH_SHIFT_COMPLETED
+          - PERFORMER_PROFILE_DELETED
+          - null
+        medical_book_status:
+          type:
+          - string
+          - 'null'
+          enum:
+          - none
+          - non_food
+          - food
+          - null
+        completed_shifts_count:
+          type: integer
+          minimum: 0
+        first_booked_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        first_shift_completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        fifth_shift_completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    ShiftTransition:
+      type: object
+      required:
+      - new_status
+      additionalProperties: false
+      properties:
+        new_status:
+          $ref: '#/components/schemas/ShiftStatus'
+        reason:
+          type:
+          - string
+          - 'null'
+        close_reason:
+          type:
+          - string
+          - 'null'
+          enum:
+          - paid
+          - canceled
+          - failed
+          - deleted
+          - null
+        failure_reason:
+          type:
+          - string
+          - 'null'
+          enum:
+          - absence
+          - no_performer_found
+          - client_rejected
+          - timesheet_invalid
+          - manual_admin_decision
+          - null
+    ShiftStatusHistory:
+      type: object
+      required:
+      - id
+      - shift_id
+      - from_status
+      - to_status
+      - transition_code
+      - occurred_at
+      properties:
+        id:
+          type: string
+        shift_id:
+          type: string
+        from_status:
+          $ref: '#/components/schemas/ShiftStatus'
+        to_status:
+          $ref: '#/components/schemas/ShiftStatus'
+        transition_code:
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+        actor_user_id:
+          type:
+          - string
+          - 'null'
+        occurred_at:
+          type: string
+          format: date-time
+        correlation_id:
+          type: string
+        metadata:
+          type: object
+          additionalProperties: true
+        actor_person_id:
+          oneOf:
+          - $ref: '#/components/schemas/PersonId'
+          - type: 'null'
+        actor_display_name:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+    ShiftTransitionResult:
+      type: object
+      required:
+      - shift
+      - history
+      properties:
+        shift:
+          $ref: '#/components/schemas/Shift'
+        history:
+          $ref: '#/components/schemas/ShiftStatusHistory'
+    OfferCampaignCreate:
+      type: object
+      required:
+      - performer_ids
+      additionalProperties: false
+      properties:
+        performer_ids:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            format: uuid
+    ShiftOfferCampaign:
+      type: object
+      required:
+      - id
+      - shift_id
+      - status
+      - created_at
+      properties:
+        id:
+          type: string
+        shift_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - draft
+          - sent
+          - closed
+          - cancelled
+        created_by_user_id:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        created_by_person_id:
+          oneOf:
+          - $ref: '#/components/schemas/PersonId'
+          - type: 'null'
+        created_by_display_name:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+    ShiftOffer:
+      type: object
+      required:
+      - id
+      - campaign_id
+      - shift_id
+      - performer_id
+      - status
+      - expires_at
+      properties:
+        id:
+          type: string
+        campaign_id:
+          type: string
+        shift_id:
+          type: string
+        performer_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - draft
+          - sent
+          - viewed
+          - accepted
+          - declined
+          - won
+          - lost
+          - expired
+          - cancelled
+        expires_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          format: date-time
+    CampaignOffer:
+      type: object
+      required:
+      - id
+      - campaign_id
+      - shift_id
+      - performer_id
+      - status
+      - expires_at
+      - sent_at
+      - public_url
+      - token
+      properties:
+        id:
+          type: string
+          format: uuid
+        campaign_id:
+          type: string
+          format: uuid
+        shift_id:
+          type: string
+          format: uuid
+        performer_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - draft
+          - sent
+          - viewed
+          - accepted
+          - declined
+          - won
+          - lost
+          - expired
+          - cancelled
+        expires_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          format: date-time
+        public_url:
+          type: string
+          description: Relative public URL on OMS5. Prefix it with the OMS5 base URL.
+          example: /v1/shift-offers/7f0c2a9e4b6d4f1c8a3e5d7b9c1f2a4e
+        token:
+          type: string
+          description: Одноразовый секрет предложения; возвращается только в исходном ответе и не логируется
+    OfferCampaignResult:
+      type: object
+      required:
+      - campaign
+      - offers
+      properties:
+        campaign:
+          $ref: '#/components/schemas/ShiftOfferCampaign'
+        offers:
+          type: array
+          items:
+            $ref: '#/components/schemas/CampaignOffer'
+    OfferAvailability:
+      type: object
+      required:
+      - status
+      - offerStatus
+      - shiftStatus
+      - available
+      properties:
+        status:
+          type: string
+        offerStatus:
+          type: string
+        shiftStatus:
+          $ref: '#/components/schemas/ShiftStatus'
+        available:
+          type: boolean
+        reason:
+          type:
+          - string
+          - 'null'
+    PublicOffer:
+      type: object
+      required:
+      - offer
+      - shift
+      - performer
+      - available
+      properties:
+        offer:
+          $ref: '#/components/schemas/ShiftOffer'
+        shift:
+          $ref: '#/components/schemas/Shift'
+        performer:
+          $ref: '#/components/schemas/Performer'
+        available:
+          type: boolean
+        reason:
+          type:
+          - string
+          - 'null'
+    ShiftAssignment:
+      type: object
+      required:
+      - id
+      - shift_id
+      - performer_id
+      - status
+      - engagement_type
+      - assigned_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        shift_id:
+          type: string
+          format: uuid
+        performer_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        assigned_at:
+          type: string
+          format: date-time
+        engagement_type:
+          type:
+          - string
+          - 'null'
+          enum:
+          - gph
+          - self_employed
+          - null
+          description: Снимок типа оформления на момент назначения; null только у назначений до обновления.
+    OfferAcceptResult:
+      type: object
+      required:
+      - offer
+      - assignment
+      - shift
+      properties:
+        offer:
+          $ref: '#/components/schemas/ShiftOffer'
+        assignment:
+          $ref: '#/components/schemas/ShiftAssignment'
+        shift:
+          $ref: '#/components/schemas/Shift'
+    TimesheetCreate:
+      type: object
+      required:
+      - performer_id
+      - shift_id
+      - work_date
+      - hours
+      additionalProperties: false
+      properties:
+        performer_id:
+          type: string
+          minLength: 1
+        shift_id:
+          type: string
+          minLength: 1
+        work_date:
+          type: string
+          format: date
+        hours:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 24
+    Timesheet:
+      allOf:
+      - $ref: '#/components/schemas/TimesheetCreate'
+      - type: object
+        required:
+        - id
+        - created_at
+        properties:
+          id:
+            type: string
+          created_at:
+            type: string
+            format: date-time
+    OperationsSummary:
+      type: object
+      required:
+      - clients
+      - performers
+      - shifts
+      - offerCampaigns
+      - offers
+      - assignments
+      - timesheets
+      properties:
+        clients:
+          type: integer
+          minimum: 0
+        performers:
+          type: integer
+          minimum: 0
+        shifts:
+          type: integer
+          minimum: 0
+        offerCampaigns:
+          type: integer
+          minimum: 0
+        offers:
+          type: integer
+          minimum: 0
+        assignments:
+          type: integer
+          minimum: 0
+        timesheets:
+          type: integer
+          minimum: 0
+    Error:
+      type: object
+      required:
+      - detail
+      properties:
+        detail: {}
+    PersonId:
+      type: string
+      pattern: ^[0-9]+$
+      description: 'Стабильный person_id OMS2: BIGINT в БД-источнике, десятичная строка в JSON, JWT и Kafka.'
+    EngagementType:
+      type: string
+      enum:
+      - gph
+      - self_employed
+      description: 'Тип оформления исполнителя: договор ГПХ или самозанятость.'
+    EngagementTypeValidationStatus:
+      type: string
+      enum:
+      - pending
+      - verified
+      - rejected
+    FunnelStage:
+      type: string
+      enum:
+      - PERFORMER_BLANK
+      - PERFORMER_PROFILE
+      - PERFORMER_DOCS_PENDING
+      - PERFORMER_READY_NON_MEDICAL
+      - PERFORMER_READY_NON_FOOD
+      - PERFORMER_READY_FOOD
+      - PERFORMER_BOOKED_SHIFT
+      - PERFORMER_FIRST_SHIFT_COMPLETED
+      - PERFORMER_FIFTH_SHIFT_COMPLETED
+      - PERFORMER_PROFILE_DELETED
+      description: PERFORMER_BLANK не хранится в профиле и используется в отчётах и проекции OMS5.
+    MedicalBookStatus:
+      type: string
+      enum:
+      - none
+      - non_food
+      - food
+  responses:
+    BadRequest:
+      description: Bad request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Forbidden
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ValidationError:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Пользовательский access token OMS1. OMS5 проверяет RS256 JWT локально по JWKS OMS1.
+    serviceTokenAuth:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: 'Внутренний сервисный доступ OMS2 -> OMS5: общий секрет в заголовке X-Service-Token, значение из OMS2_SERVICE_SECRET.'

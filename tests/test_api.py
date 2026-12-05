@@ -288,9 +288,24 @@ class OperationalApiTest(unittest.TestCase):
             for route in self.api.app.routes
             if isinstance(route, APIRoute)
         }
-        for path in ("/performers/by-person/{person_id}", "/performers/{performer_id}"):
-            dependency_calls = [dependency.call for dependency in routes[path].dependant.dependencies]
-            self.assertIn(self.api.require_service_token, dependency_calls)
+        self.assertIn("/internal/performers/sync", routes)
+        self.assertIn("/internal/performers/by-person/{person_id}", routes)
+        self.assertNotIn("/performers/sync", routes)
+        self.assertNotIn("/performers/by-person/{person_id}", routes)
+
+        internal_dependencies = [
+            dependency.call
+            for dependency in routes["/internal/performers/by-person/{person_id}"].dependant.dependencies
+        ]
+        self.assertIn(self.api.require_service_token, internal_dependencies)
+        self.assertNotIn(self.api.require_principal, internal_dependencies)
+
+        public_dependencies = [
+            dependency.call
+            for dependency in routes["/performers/{performer_id}"].dependant.dependencies
+        ]
+        self.assertIn(self.api.require_service_token, public_dependencies)
+        self.assertIn(self.api.require_principal, public_dependencies)
 
         for token in (None, "wrong"):
             with self.assertRaises(HTTPException) as context:

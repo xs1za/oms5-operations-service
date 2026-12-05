@@ -583,7 +583,7 @@ def create_client(payload: ClientCreate, principal: dict = Depends(require_princ
     return item
 
 
-@app.post("/performers/sync")
+@app.post("/internal/performers/sync")
 def sync_performer(payload: PerformerSync, _: None = Depends(require_service_token)) -> dict:
     person_id = resolve_performer_person_id(payload)
     existing = storage.get_performer_by_person_id(person_id)
@@ -613,7 +613,7 @@ def sync_performer(payload: PerformerSync, _: None = Depends(require_service_tok
     return _performer_response(item)
 
 
-@app.get("/performers/by-person/{person_id}")
+@app.get("/internal/performers/by-person/{person_id}")
 def get_performer_by_person(person_id: str, _: None = Depends(require_service_token)) -> dict:
     try:
         resolved = int(person_id)
@@ -626,7 +626,11 @@ def get_performer_by_person(person_id: str, _: None = Depends(require_service_to
 
 
 @app.get("/performers/{performer_id}")
-def get_performer(performer_id: str, _: None = Depends(require_service_token)) -> dict:
+def get_performer(
+    performer_id: str,
+    _: None = Depends(require_service_token),
+    _principal: dict = Depends(require_principal),
+) -> dict:
     try:
         UUID(performer_id)
     except (TypeError, ValueError):
