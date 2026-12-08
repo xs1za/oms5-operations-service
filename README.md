@@ -330,6 +330,8 @@ GET /operations/summary
 }
 ```
 
+Через Gateway сводка доступна по `http://ops.oms.test/v1/operations/summary`.
+
 ## PostgreSQL
 
 Операционное состояние OMS5 хранится в PostgreSQL. При старте приложения выполняется идемпотентная миграция:
@@ -365,6 +367,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8005
 - `operations.shift.assigned` и `operations.shift.completed` - event_type values in topic `operations.performer.v1`, ключ — `person_id`.
 - `operations.timesheet.submitted` - табель отправлен.
 - `operations.shift.closed` - смена закрыта.
+
+Consumer-ы есть только у `operations.shift.status_changed`, `operations.performer.v1` и его event_type `operations.shift.assigned`/`operations.shift.completed`; у остальных событий `operations.*` consumer-ов сейчас нет.
 
 ### `operations.shift.status_changed`
 
@@ -435,11 +439,7 @@ docker run -d --rm `
 http://localhost:8088
 ```
 
-Через Gateway сервис доступен без port-forward. Встроенный Swagger UI OMS5:
-
-```text
-http://oms.local/oms5/docs
-```
+Через Gateway доступны API и операционный health endpoint `http://ops.oms.test/oms5/health`. Встроенный Swagger UI через Gateway не публикуется; для него используйте port-forward из раздела Kubernetes.
 
 ## Docker
 
