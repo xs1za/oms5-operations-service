@@ -71,6 +71,13 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             self.assertNotIn(operation_id, operation_ids, operation_id)
             operation_ids.add(operation_id)
 
+    def test_shift_history_requires_user_jwt(self):
+        operation = self.operations[("get", "/v1/shifts/{shiftId}/history")]
+        self.assertEqual(operation["x-oms-plane"], "public")
+        self.assertEqual(operation["security"], [{"bearerAuth": []}])
+        self.assertEqual(operation["x-auth-mode"], "user_jwt")
+        self.assertIn("401", operation["responses"])
+
     def test_operations_summary_is_ops_with_bearer(self):
         operation = self.operations[("get", "/v1/operations/summary")]
         self.assertEqual(operation["x-oms-plane"], "ops")

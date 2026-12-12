@@ -157,13 +157,22 @@ class ClientCreate(BaseModel):
             raise ValueError("country_code must be a two-letter code")
         return normalized
 
-    @field_validator("lon", "lat")
+    @field_validator("lon")
     @classmethod
-    def validate_coordinate(cls, value: float | None) -> float | None:
+    def validate_longitude(cls, value: float | None) -> float | None:
         if value is None:
             return None
         if not -180 <= value <= 180:
-            raise ValueError("coordinate is out of range")
+            raise ValueError("longitude is out of range")
+        return value
+
+    @field_validator("lat")
+    @classmethod
+    def validate_latitude(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if not -90 <= value <= 90:
+            raise ValueError("latitude is out of range")
         return value
 
 
@@ -791,7 +800,7 @@ def get_public_offer(token: str) -> dict:
 
 @app.post("/public/shift-offers/{token}/viewed")
 def mark_offer_viewed(token: str) -> dict:
-    correlation_id = f"corr_{uuid4().hex}"
+    correlation_id = str(uuid4())
     view = {"id": str(uuid4()), "viewed_at": utcnow(), "ip_address": None, "user_agent": None, "correlation_id": correlation_id}
     try:
         offer, shift = storage.mark_offer_viewed(token_hash(token), view)

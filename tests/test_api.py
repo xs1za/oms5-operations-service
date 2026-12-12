@@ -4,6 +4,7 @@ import unittest
 from uuid import uuid4
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 
 DATABASE_URL = os.getenv("OMS5_TEST_DATABASE_URL")
@@ -235,6 +236,16 @@ class OperationalApiTest(unittest.TestCase):
         self.assertEqual(campaign["created_by_display_name"], "Другой Оператор")
         self.assertTrue(campaign["created_at"].endswith("Z"))
 
+    def test_client_latitude_is_limited_to_physical_range(self):
+        with self.assertRaises(ValidationError):
+            self.api.ClientCreate(name="Bad Latitude", client_type_code="object", lat=91)
+        with self.assertRaises(ValidationError):
+            self.api.ClientCreate(name="Bad Latitude", client_type_code="object", lat=-91)
+        with self.assertRaises(ValidationError):
+            self.api.ClientCreate(name="Bad Longitude", client_type_code="object", lon=181)
+        self.api.ClientCreate(name="North Pole", client_type_code="object", lat=90, lon=180)
+        self.api.ClientCreate(name="South Pole", client_type_code="object", lat=-90, lon=-180)
+
     def test_client_hierarchy_is_limited_to_three_levels(self):
         deep_id = str(uuid4())
         now = datetime.now(timezone.utc)
@@ -447,6 +458,33 @@ class OperationalApiTest(unittest.TestCase):
         result = self.campaign(shift["id"], [self.performer_id])
         self.assertEqual(len(result["offers"]), 1)
         self.assertEqual(result["offers"][0]["performer_id"], self.performer_id)
+
+    def test_mark_offer_viewed_logs_view_and_event(self):
+        shift = self.make_shift()
+        campaign = self.campaign(shift["id"], [self.performer_id])
+        offer = campaign["offers"][0]
+        events = []
+        original_emit = self.api.emit
+        self.api.emit = lambda event_type, payload, correlation_id=None, **kwargs: events.append(
+            {"type": event_type, "payload": payload, "correlation_id": correlation_id}
+        )
+        try:
+            first = self.api.mark_offer_viewed(offer["token"])
+            second = self.api.mark_offer_viewed(offer["token"])
+        finally:
+            self.api.emit = original_emit
+
+        self.assertEqual(first["status"], "logged")
+        self.assertEqual(first["offerStatus"], "viewed")
+        self.assertEqual(second["status"], "logged")
+        with self.storage.connection() as connection:
+            rows = connection.execute(
+                "SELECT correlation_id FROM shift_offer_views WHERE offer_id = %s", (offer["id"],)
+            ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(len(row["correlation_id"]) <= 36 for row in rows))
+        self.assertEqual([event["type"] for event in events], ["operations.shift.offer_viewed"] * 2)
+        self.assertEqual({event["correlation_id"] for event in events}, {row["correlation_id"] for row in rows})
 
     def test_accept_stores_engagement_snapshot_and_single_outbox_fact(self):
         shift = self.make_shift()
