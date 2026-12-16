@@ -332,6 +332,32 @@ GET /operations/summary
 
 Через Gateway сводка доступна по `http://ops.oms.test/v1/operations/summary`.
 
+## Оплата, прайс-листы и каталог смен
+
+Смена хранит `publish_at`, требования `required_engagement_type` / `required_medical_book_status`, ставку `pay_rate`, валюту `pay_currency` (только `RUB`), единицу `pay_unit` (`shift` или `hour`), ссылку `rate_line_id`, описание `description`, контакт `on_site_contact` и счётчик `version`. При создании смены оператор передаёт либо `rate_line_id`, либо явные `pay_rate`/`pay_unit`; одновременная передача возвращает `422 rate_source_conflict`. Ставка из строки прайс-листа копируется в смену, поэтому последующее изменение или архивация карты не меняет уже сохранённые условия.
+
+Расчёт суммы: для `pay_unit=shift` итог равен ставке, для `pay_unit=hour` итог равен `pay_rate * (ends_at - starts_at)` в часах с округлением `ROUND_HALF_UP` до двух знаков. API отдаёт `pay` строками с двумя знаками: `{"rate": "400.00", "currency": "RUB", "unit": "hour", "total": "3200.00"}`.
+
+Прайс-листы клиента ведутся через операторские маршруты OMS5 (через gateway — `/v1/operations/...`):
+
+- `POST /operations/rate-cards` — создать карту в статусе `draft`;
+- `PATCH /operations/rate-cards/{card_id}` — изменить карту и перевести её в `active` или `archived`; у клиента может быть только одна активная карта, конфликт возвращает `409 active_rate_card_exists`;
+- `PUT /operations/rate-cards/{card_id}/lines` — upsert строки ставки по паре `engagement_type + pay_unit`; архивированная карта возвращает `409 rate_card_archived`, неверная ставка — `422 invalid_rate`;
+- `PATCH /operations/settings` — изменить глобальную настройку `cancellation_deadline_hours` (целое от 1 до 720, по умолчанию 24; ошибка — `422 invalid_setting`).
+
+Опубликованная смена `A20_SOURCING` (`publish_at IS NOT NULL AND publish_at <= now()`) доступна исполнителю в каталоге через performer JWT:
+
+```http
+GET /shifts/available?starts_at_from=...&starts_at_to=...&city=...&country_code=...&client_id=...&engagement_type=...&medical_book_status=...&min_rate=...&eligible_only=true&cursor=...&limit=20
+GET /shifts/{shift_id}
+```
+
+Каталог поддерживает фильтры, keyset-пагинацию по `(starts_at, shift_id)` с непрозрачным подписанным `X-Next-Cursor`, расчёт допуска единой функцией `app/eligibility.py:evaluate_performer_eligibility`, активный оффер исполнителя, признак собственной брони и текущий дедлайн отмены. Деталь дополнительно содержит `description`, `on_site_contact`, `cancellation_policy` и `booking`. Смена не из `A20_SOURCING` или неопубликованная отдаётся только владельцу активной брони, остальным — `404 shift_not_found`. Коды причин допуска: `profile_incomplete`, `documents_pending`, `documents_rejected`, `engagement_type_not_verified`, `medical_book_missing`, `account_blocked`, `rating_blocked`.
+
+Проекция `performers` расширена полями `rating`, `booking_blocked`, `block_reason`, `documents_status`; `PerformerSync` и консьюмер `people.performer.v1` обновляют эти поля, если они присутствуют в payload, и сохраняют прежние значения при их отсутствии.
+
+Метрики Prometheus доступны на `GET /metrics`: `oms5_catalog_requests_total{result}`, `oms5_catalog_query_duration_seconds`, `oms5_rate_card_changes_total`, `oms5_settings_updates_total`.
+
 ## PostgreSQL
 
 Операционное состояние OMS5 хранится в PostgreSQL. При старте приложения выполняется идемпотентная миграция:
@@ -339,6 +365,7 @@ GET /operations/summary
 ```text
 app/migrations/001_create_operational_state.sql
 app/migrations/002_performer_funnel_and_outbox.sql
+app/migrations/003_pay_rate_cards_and_catalog.sql
 ```
 
 Подключение задается переменной `DATABASE_URL`. В Kubernetes она передается через Secret. Для локального запуска:

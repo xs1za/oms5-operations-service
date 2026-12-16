@@ -29,6 +29,8 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             "/internal/performers/by-person/{personId}",
             "/v1/performers/{performerId}",
             "/v1/shifts",
+            "/v1/shifts/available",
+            "/v1/shifts/{shiftId}",
             "/v1/shifts/{shiftId}/transition",
             "/v1/shifts/{shiftId}/history",
             "/v1/shifts/{shiftId}/offer-campaigns",
@@ -38,6 +40,10 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             "/v1/shift-offers/{token}/decline",
             "/v1/clients",
             "/v1/timesheets",
+            "/v1/operations/rate-cards",
+            "/v1/operations/rate-cards/{cardId}",
+            "/v1/operations/rate-cards/{cardId}/lines",
+            "/v1/operations/settings",
         }
         self.assertTrue(expected.issubset(paths))
         self.assertEqual(

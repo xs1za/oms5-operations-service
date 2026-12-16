@@ -1,23 +1,55 @@
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import StrEnum
 from hashlib import sha256
+import base64
+import binascii
+import hmac
+import json
 import logging
 import os
 from secrets import token_urlsafe
+from secrets import compare_digest
+from time import monotonic
+from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exception_handlers import (
+    http_exception_handler as default_http_exception_handler,
+    request_validation_exception_handler as default_request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from threading import Thread
 
-from app.auth import OPS_ROLES, principal_person_id, require_internal_token, require_operator, require_principal, require_service_token
+from app import metrics
+from app.auth import (
+    OPS_ROLES,
+    principal_person_id,
+    require_internal_token,
+    require_operator,
+    require_performer,
+    require_principal,
+    require_service_token,
+)
+from app.eligibility import DOCUMENTS_STATUSES, evaluate_performer_eligibility
 from app.funnel_outbox import enqueue_fact, funnel_outbox_enabled, run_funnel_outbox
 from app.healthcheck.router import router as healthcheck_router
 from app.kafka import publish_event
 from app.person_consumer import run_person_consumer
 from app.settings import settings
-from app.storage import storage
+from app.storage import (
+    ActiveRateCardExistsError,
+    RateCardArchivedError,
+    RateCardNotFoundError,
+    storage,
+)
 
 
 app = FastAPI(title="OMS5 Operations Service", version="0.2.0", root_path=settings.root_path)
@@ -30,6 +62,50 @@ app.add_middleware(
 )
 app.include_router(healthcheck_router)
 logger = logging.getLogger(settings.service_name)
+
+
+def _catalog_path_kind(request: Request) -> str | None:
+    path = request.url.path.rstrip("/")
+    if path.endswith("/shifts/available"):
+        return "list"
+    parts = path.split("/")
+    if request.method == "GET" and len(parts) >= 2 and parts[-2] == "shifts" and parts[-1] != "available":
+        return "detail"
+    return None
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(request: Request, exc: RequestValidationError) -> Response:
+    if request.url.path.rstrip("/").endswith("/operations/settings"):
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={
+                "detail": {
+                    "code": "invalid_setting",
+                    "message": "cancellation_deadline_hours must be an integer from 1 to 720",
+                }
+            },
+        )
+    if _catalog_path_kind(request) is not None:
+        metrics.record_catalog_request("validation_error")
+    return await default_request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    if _catalog_path_kind(request) is not None:
+        if exc.status_code == 404:
+            result = "not_found"
+        elif exc.status_code == 401:
+            result = "unauthorized"
+        elif exc.status_code == 403:
+            result = "forbidden"
+        elif exc.status_code == 422:
+            result = "validation_error"
+        else:
+            result = str(exc.status_code)
+        metrics.record_catalog_request(result)
+    return await default_http_exception_handler(request, exc)
 
 
 class ShiftStatus(StrEnum):
@@ -95,6 +171,22 @@ ALLOWED_TRANSITIONS = {
 ENGAGEMENT_TYPES = {"gph", "self_employed"}
 ENGAGEMENT_VALIDATION_STATUSES = {"pending", "verified", "rejected"}
 MEDICAL_BOOK_STATUSES = {"none", "non_food", "food"}
+RATE_CARD_STATUSES = {"draft", "active", "archived"}
+PAY_UNITS = {"shift", "hour"}
+CATALOG_MAX_RANGE = timedelta(days=31)
+CATALOG_DEFAULT_RANGE = timedelta(days=14)
+CATALOG_DEFAULT_TIMEZONE = "Europe/Moscow"
+SHIFT_EDITABLE_STATUSES = {ShiftStatus.DRAFT, ShiftStatus.CONFIRM, ShiftStatus.SOURCING}
+SHIFT_OWNER_DETAIL_STATUSES = {
+    ShiftStatus.CHOICE,
+    ShiftStatus.EXECUTION,
+    ShiftStatus.VERIFY,
+    ShiftStatus.SETTLE,
+    ShiftStatus.DOCS_CONFIRM,
+    ShiftStatus.CLOSED,
+    ShiftStatus.ARCHIVE,
+}
+MONEY_QUANTUM = Decimal("0.01")
 FUNNEL_STAGES = {
     "PERFORMER_BLANK",
     "PERFORMER_PROFILE",
@@ -135,6 +227,7 @@ class ClientCreate(BaseModel):
     client_type_code: str = "head"
     parent_client_id: str | None = None
     address: str | None = None
+    city: str | None = Field(default=None, max_length=255)
     country_code: str | None = None
     timezone: str | None = None
     lon: float | None = None
@@ -191,6 +284,10 @@ class PerformerSync(BaseModel):
     first_booked_at: datetime | None = None
     first_shift_completed_at: datetime | None = None
     fifth_shift_completed_at: datetime | None = None
+    rating: Decimal | None = Field(default=None, ge=0, le=5)
+    booking_blocked: bool | None = None
+    block_reason: str | None = Field(default=None, max_length=64)
+    documents_status: str | None = None
 
     @field_validator("person_id", mode="before")
     @classmethod
@@ -238,6 +335,13 @@ class PerformerSync(BaseModel):
             raise ValueError("medical_book_status must be none, non_food or food")
         return value
 
+    @field_validator("documents_status")
+    @classmethod
+    def validate_documents_status(cls, value: str | None) -> str | None:
+        if value is not None and value not in DOCUMENTS_STATUSES:
+            raise ValueError("documents_status must be none, pending, rejected or verified")
+        return value
+
 
 def resolve_performer_person_id(payload: PerformerSync) -> int:
     try:
@@ -262,6 +366,15 @@ class ShiftCreate(BaseModel):
     ends_at: datetime
     location: str | None = Field(default=None, max_length=255)
     required_performers_count: int = Field(default=1, ge=1, le=1)
+    publish_at: datetime | None = None
+    required_engagement_type: str | None = None
+    required_medical_book_status: str | None = None
+    pay_rate: Any = None
+    pay_currency: str | None = None
+    pay_unit: str | None = None
+    rate_line_id: str | None = None
+    description: str | None = None
+    on_site_contact: str | None = None
 
     @field_validator("ends_at")
     @classmethod
@@ -272,6 +385,22 @@ class ShiftCreate(BaseModel):
         return value
 
 
+class ShiftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    publish_at: datetime | None = None
+    required_engagement_type: str | None = None
+    required_medical_book_status: str | None = None
+    pay_rate: Any = None
+    pay_currency: str | None = None
+    pay_unit: str | None = None
+    rate_line_id: str | None = None
+    description: str | None = None
+    on_site_contact: str | None = None
+
+
 class ShiftTransition(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -279,6 +408,33 @@ class ShiftTransition(BaseModel):
     reason: str | None = None
     close_reason: CloseReason | None = None
     failure_reason: FailureReason | None = None
+    publish_at: datetime | None = None
+
+
+class RateCardCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str
+    name: str = Field(min_length=1, max_length=120)
+    valid_from: date
+    valid_to: date | None = None
+
+
+class RateCardUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    valid_from: date | None = None
+    valid_to: date | None = None
+    status: str | None = None
+
+
+class RateLineUpsert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    engagement_type: str
+    pay_unit: str = "shift"
+    pay_rate: Any = None
 
 
 class OfferCampaignCreate(BaseModel):
@@ -319,6 +475,11 @@ class TimesheetCreate(BaseModel):
     hours: float = Field(gt=0, le=24)
 
 
+@app.get("/metrics", include_in_schema=False)
+def metrics_endpoint() -> Response:
+    return Response(content=generate_latest(metrics.METRICS_REGISTRY), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.on_event("startup")
 def initialize_database() -> None:
     storage.migrate()
@@ -344,10 +505,21 @@ def _person_id_str(value: int | None) -> str | None:
     return str(value) if value is not None else None
 
 
+def _money_string(value: Decimal | str | int | float | None) -> str | None:
+    if value is None:
+        return None
+    decimal_value = Decimal(str(value)).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    return format(decimal_value, "f")
+
+
 def _serialize_shift_author(item: dict) -> dict:
     result = dict(item)
     result["created_by_person_id"] = _person_id_str(result.get("created_by_person_id"))
     result["assigned_performer_person_id"] = _person_id_str(result.get("assigned_performer_person_id"))
+    if result.get("pay_rate") is not None:
+        result["pay_rate"] = _money_string(result["pay_rate"])
+    if result.get("rate_line_id") is not None:
+        result["rate_line_id"] = str(result["rate_line_id"])
     return result
 
 
@@ -379,6 +551,7 @@ def _offer_response(offer: dict, token: str) -> dict:
 
 
 def _performer_response(item: dict) -> dict:
+    rating = item.get("rating")
     return {
         "id": item["id"],
         "person_id": _person_id_str(item.get("person_id")),
@@ -397,6 +570,10 @@ def _performer_response(item: dict) -> dict:
         "first_shift_completed_at": _optional_utc_iso(item.get("first_shift_completed_at")),
         "fifth_shift_completed_at": _optional_utc_iso(item.get("fifth_shift_completed_at")),
         "merged_into_performer_id": item.get("merged_into_performer_id"),
+        "rating": float(rating) if rating is not None else None,
+        "booking_blocked": bool(item.get("booking_blocked")),
+        "block_reason": item.get("block_reason"),
+        "documents_status": item.get("documents_status"),
     }
 
 
@@ -567,6 +744,325 @@ def offer_availability(offer: dict, shift: dict) -> dict:
     return {"available": True, "reason": None}
 
 
+def api_error(status_code: int, code: str, message: str | None = None, **extra: Any) -> HTTPException:
+    detail: dict[str, Any] = {"code": code}
+    if message is not None:
+        detail["message"] = message
+    detail.update(extra)
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+def validate_positive_rate(value: Any) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise api_error(422, "invalid_rate", "pay_rate must be a positive decimal with at most two decimals")
+    try:
+        rate = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise api_error(422, "invalid_rate", "pay_rate must be a positive decimal with at most two decimals") from None
+    if not rate.is_finite() or rate <= 0:
+        raise api_error(422, "invalid_rate", "pay_rate must be greater than zero")
+    quantized = rate.quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    if quantized != rate:
+        raise api_error(422, "invalid_rate", "pay_rate must have at most two decimal places")
+    if quantized >= Decimal("10000000000"):
+        raise api_error(422, "invalid_rate", "pay_rate is out of range")
+    return quantized
+
+
+def validate_pay_currency(value: str | None) -> str:
+    if value is None:
+        return "RUB"
+    if not isinstance(value, str) or value.strip().upper() != "RUB":
+        raise api_error(422, "unsupported_currency", "Only RUB currency is supported")
+    return "RUB"
+
+
+def validate_pay_unit(value: str | None) -> str:
+    if value is None:
+        return "shift"
+    if value not in PAY_UNITS:
+        raise api_error(422, "validation_error", "pay_unit must be shift or hour")
+    return value
+
+
+def validate_shift_requirements(engagement_type: str | None, medical_book_status: str | None) -> None:
+    if engagement_type is not None and engagement_type not in ENGAGEMENT_TYPES:
+        raise api_error(422, "validation_error", "required_engagement_type must be gph or self_employed")
+    if medical_book_status is not None and medical_book_status not in MEDICAL_BOOK_STATUSES:
+        raise api_error(422, "validation_error", "required_medical_book_status must be none, non_food or food")
+
+
+def validate_uuid_value(value: str | None, field_name: str) -> str | None:
+    if value is None:
+        return None
+    try:
+        return str(UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        raise api_error(422, "validation_error", f"{field_name} must be a UUID string") from None
+
+
+def resolve_rate_line(rate_line_id: str, client_id: str | None = None) -> dict[str, Any]:
+    normalized = validate_uuid_value(rate_line_id, "rate_line_id")
+    line = storage.get_rate_line(normalized) if normalized else None
+    if line is None:
+        raise api_error(404, "rate_line_not_found", "Rate line not found")
+    if line.get("card_status") == "archived":
+        raise api_error(409, "rate_card_archived", "Rate card is archived")
+    if client_id is not None and str(line.get("client_id")) != str(client_id):
+        raise api_error(422, "validation_error", "rate_line_id belongs to another client")
+    return {
+        "rate_line_id": line["id"],
+        "pay_rate": Decimal(str(line["pay_rate"])).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP),
+        "pay_currency": validate_pay_currency(line.get("currency") or "RUB"),
+        "pay_unit": validate_pay_unit(line.get("pay_unit") or "shift"),
+    }
+
+
+def serialize_rate_card(card: dict) -> dict:
+    return {
+        "id": card["id"],
+        "client_id": card["client_id"],
+        "name": card["name"],
+        "currency": (card.get("currency") or "RUB").strip() if isinstance(card.get("currency"), str) else "RUB",
+        "status": card["status"],
+        "valid_from": card["valid_from"].isoformat() if hasattr(card["valid_from"], "isoformat") else card["valid_from"],
+        "valid_to": card["valid_to"].isoformat() if card.get("valid_to") is not None and hasattr(card["valid_to"], "isoformat") else card.get("valid_to"),
+        "created_at": utc_iso(as_aware(card["created_at"])),
+        "updated_at": utc_iso(as_aware(card["updated_at"])),
+    }
+
+
+def serialize_rate_line(line: dict) -> dict:
+    return {
+        "id": line["id"],
+        "card_id": line["card_id"],
+        "engagement_type": line["engagement_type"],
+        "pay_unit": line["pay_unit"],
+        "pay_rate": _money_string(line["pay_rate"]),
+    }
+
+
+def _parse_query_datetime(value: str | datetime, field_name: str) -> datetime:
+    if isinstance(value, datetime):
+        return as_aware(value).astimezone(timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        raise api_error(422, "invalid_period", f"{field_name} must be an RFC 3339 date-time") from None
+    return as_aware(parsed).astimezone(timezone.utc)
+
+
+def _catalog_filter_hash(
+    *,
+    starts_at_from: str | None,
+    starts_at_to: str | None,
+    city: str | None,
+    country_code: str | None,
+    client_id: str | None,
+    engagement_type: str | None,
+    medical_book_status: str | None,
+    min_rate: Decimal | None,
+    eligible_only: bool,
+) -> str:
+    payload = {
+        "starts_at_from": starts_at_from,
+        "starts_at_to": starts_at_to,
+        "city": city,
+        "country_code": country_code,
+        "client_id": client_id,
+        "engagement_type": engagement_type,
+        "medical_book_status": medical_book_status,
+        "min_rate": _money_string(min_rate) if min_rate is not None else None,
+        "eligible_only": eligible_only,
+    }
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+_cursor_secret_warned = False
+
+
+def _cursor_secret() -> bytes:
+    global _cursor_secret_warned
+    secret = (
+        settings.service_client_secret
+        or settings.oms5_internal_service_secret
+        or settings.oms2_service_secret
+    )
+    if not secret:
+        if not _cursor_secret_warned:
+            logger.warning("Catalog cursor signing uses an insecure development fallback secret")
+            _cursor_secret_warned = True
+        secret = "oms5-catalog-cursor"
+    return secret.encode("utf-8")
+
+
+def encode_catalog_cursor(starts_at: datetime, shift_id: str, filter_hash: str) -> str:
+    body = {
+        "starts_at": utc_iso(as_aware(starts_at)),
+        "id": shift_id,
+        "filter_hash": filter_hash,
+    }
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(_cursor_secret(), raw, sha256).hexdigest()
+    envelope = {"body": body, "signature": signature}
+    encoded = base64.urlsafe_b64encode(json.dumps(envelope, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return encoded.rstrip("=")
+
+
+def decode_catalog_cursor(cursor: str, filter_hash: str) -> tuple[datetime, str]:
+    if not isinstance(cursor, str) or not cursor:
+        raise api_error(422, "invalid_cursor", "Cursor is invalid")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        envelope = json.loads(raw.decode("utf-8"))
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("body"), dict):
+            raise ValueError("invalid envelope")
+        body = envelope["body"]
+        signature = envelope.get("signature")
+        if not isinstance(signature, str):
+            raise ValueError("missing signature")
+        body_raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        expected = hmac.new(_cursor_secret(), body_raw, sha256).hexdigest()
+        if not compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        if body.get("filter_hash") != filter_hash:
+            raise ValueError("filter mismatch")
+        raw_starts_at = str(body["starts_at"])
+        starts_at = datetime.fromisoformat(raw_starts_at.replace("Z", "+00:00"))
+        starts_at = as_aware(starts_at).astimezone(timezone.utc)
+        shift_id = str(body["id"])
+        UUID(shift_id)
+        return starts_at, shift_id
+    except (ValueError, TypeError, KeyError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+        raise api_error(422, "invalid_cursor", "Cursor is invalid") from None
+
+
+def calculate_pay_total(rate: Decimal, unit: str, starts_at: datetime, ends_at: datetime) -> Decimal:
+    if unit == "shift":
+        return rate.quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    delta = as_aware(ends_at) - as_aware(starts_at)
+    seconds = Decimal(delta.days * 86400 + delta.seconds) + (Decimal(delta.microseconds) / Decimal(1_000_000))
+    hours = seconds / Decimal(3600)
+    return (rate * hours).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+def build_catalog_item(
+    row: dict,
+    performer: dict | None,
+    now: datetime,
+    deadline_hours: int,
+) -> dict:
+    starts_at = as_aware(row["starts_at"])
+    ends_at = as_aware(row["ends_at"])
+    pay_rate = row.get("pay_rate")
+    pay_unit = (row.get("pay_unit") or "shift")
+    pay_currency = (row.get("pay_currency") or "RUB")
+    if isinstance(pay_currency, str):
+        pay_currency = pay_currency.strip() or "RUB"
+    if pay_rate is not None:
+        rate_decimal = Decimal(str(pay_rate)).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+        total = calculate_pay_total(rate_decimal, pay_unit, starts_at, ends_at)
+        pay = {
+            "rate": format(rate_decimal, "f"),
+            "currency": pay_currency,
+            "unit": pay_unit,
+            "total": format(total, "f"),
+        }
+    else:
+        pay = {"rate": None, "currency": pay_currency, "unit": pay_unit, "total": None}
+    timezone_name = row.get("timezone")
+    if not timezone_name or not str(timezone_name).strip():
+        timezone_name = CATALOG_DEFAULT_TIMEZONE
+    country_code = row.get("country_code")
+    if isinstance(country_code, str):
+        country_code = country_code.strip() or None
+    active_offer = None
+    if row.get("active_offer_id") is not None:
+        active_offer = {
+            "offer_id": str(row["active_offer_id"]),
+            "expires_at": utc_iso(as_aware(row["active_offer_expires_at"])),
+        }
+    return {
+        "shift_id": str(row["id"]),
+        "status": row["status"],
+        "starts_at": utc_iso(starts_at),
+        "ends_at": utc_iso(ends_at),
+        "timezone": timezone_name,
+        "client": {
+            "id": str(row["client_id"]),
+            "name": row.get("client_name"),
+            "object_name": row.get("object_name"),
+        },
+        "location": {
+            "address": row.get("address"),
+            "city": row.get("city"),
+            "country_code": country_code,
+            "lat": row.get("lat"),
+            "lon": row.get("lon"),
+        },
+        "requirements": {
+            "engagement_type": row.get("required_engagement_type"),
+            "medical_book_status": row.get("required_medical_book_status"),
+        },
+        "pay": pay,
+        "cancellation_deadline_hours": deadline_hours,
+        "available_slots": 0 if row.get("has_active_assignment") else 1,
+        "publish_at": _optional_utc_iso(row.get("publish_at")),
+        "booked_by_me": bool(row.get("booked_by_me")),
+        "active_offer": active_offer,
+        "eligibility": evaluate_performer_eligibility(performer, row, now),
+    }
+
+
+def build_booking_summary(
+    assignment: dict | None,
+    shift_row: dict,
+    deadline_hours: int,
+) -> dict | None:
+    if assignment is None:
+        return None
+    assignment_status = assignment.get("status")
+    close_reason = shift_row.get("close_reason")
+    failure_reason = shift_row.get("failure_reason")
+    if (
+        assignment_status == "cancelled"
+        or assignment.get("removed_at") is not None
+        or close_reason in ("canceled", "deleted")
+        or failure_reason == "absence"
+    ):
+        status_value = "cancelled"
+    elif (
+        assignment_status == "completed"
+        or assignment.get("completed_at") is not None
+        or close_reason == "paid"
+    ):
+        status_value = "completed"
+    else:
+        status_value = "booked"
+    cancelled_at = assignment.get("removed_at") if status_value == "cancelled" else None
+    if status_value == "completed":
+        rating_status = "pending"
+    elif status_value == "cancelled":
+        removed_at = assignment.get("removed_at")
+        allowed_until = as_aware(shift_row["starts_at"]) - timedelta(hours=deadline_hours)
+        rating_status = (
+            "pending"
+            if removed_at is not None and as_aware(removed_at) > allowed_until
+            else "none"
+        )
+    else:
+        rating_status = "none"
+    return {
+        "booking_id": str(assignment["id"]),
+        "status": status_value,
+        "booked_at": _optional_utc_iso(assignment.get("assigned_at")),
+        "cancelled_at": _optional_utc_iso(cancelled_at),
+        "rating_delta": None,
+        "rating_status": rating_status,
+    }
+
+
 @app.post("/clients", status_code=status.HTTP_201_CREATED)
 def create_client(payload: ClientCreate, principal: dict = Depends(require_principal)) -> dict:
     require_operator(principal)
@@ -617,6 +1113,10 @@ def sync_performer(payload: PerformerSync, _: None = Depends(require_service_tok
         "first_shift_completed_at": payload.first_shift_completed_at,
         "fifth_shift_completed_at": payload.fifth_shift_completed_at,
     }
+    provided = payload.model_fields_set
+    for field_name in ("rating", "booking_blocked", "block_reason", "documents_status"):
+        if field_name in provided:
+            item[field_name] = getattr(payload, field_name)
     item = storage.sync_performer(item, created=existing is None)
     emit("operations.performer.created" if existing is None else "operations.performer.updated", item)
     return _performer_response(item)
@@ -665,10 +1165,41 @@ def create_shift(payload: ShiftCreate, principal: dict = Depends(require_princip
     else:
         require_operator(principal)
     ensure_open_reporting_period(payload.starts_at)
+    validate_shift_requirements(payload.required_engagement_type, payload.required_medical_book_status)
+
+    if payload.rate_line_id is not None and (
+        payload.pay_rate is not None or payload.pay_unit is not None or payload.pay_currency is not None
+    ):
+        raise api_error(422, "rate_source_conflict", "rate_line_id cannot be combined with explicit pay fields")
+
+    publish_at = as_aware(payload.publish_at).astimezone(timezone.utc) if payload.publish_at is not None else None
+    if payload.rate_line_id is not None:
+        rate_values = resolve_rate_line(payload.rate_line_id, payload.client_id)
+        pay_rate = rate_values["pay_rate"]
+        pay_currency = rate_values["pay_currency"]
+        pay_unit = rate_values["pay_unit"]
+        rate_line_id = rate_values["rate_line_id"]
+    else:
+        pay_currency = validate_pay_currency(payload.pay_currency)
+        pay_unit = validate_pay_unit(payload.pay_unit)
+        pay_rate = validate_positive_rate(payload.pay_rate) if payload.pay_rate is not None else None
+        rate_line_id = None
+    if pay_rate is None and publish_at is not None:
+        raise api_error(422, "pay_rate_required", "pay_rate is required to publish shift")
+
     now = utcnow()
     item = {
         "id": str(uuid4()),
         **payload.model_dump(),
+        "publish_at": publish_at,
+        "required_engagement_type": payload.required_engagement_type,
+        "required_medical_book_status": payload.required_medical_book_status,
+        "pay_rate": pay_rate,
+        "pay_currency": pay_currency,
+        "pay_unit": pay_unit,
+        "rate_line_id": rate_line_id,
+        "description": payload.description,
+        "on_site_contact": payload.on_site_contact,
         "status": ShiftStatus.DRAFT,
         "assigned_performer_id": None,
         "assigned_performer_person_id": None,
@@ -676,6 +1207,7 @@ def create_shift(payload: ShiftCreate, principal: dict = Depends(require_princip
         "failure_reason": None,
         "auto_closed": False,
         "auto_close_reason": None,
+        "version": 0,
         "created_at": now,
         "updated_at": now,
         "created_by_user_id": principal.get("user_id"),
@@ -701,6 +1233,16 @@ def transition_shift(shift_id: str, payload: ShiftTransition, principal: dict = 
         if shift is None:
             raise HTTPException(status_code=404, detail="Shift not found")
         history = make_history(shift, payload.new_status, payload.reason, actor_user_id, actor_person_id, actor_display_name)
+        if payload.new_status == ShiftStatus.SOURCING and shift.get("pay_rate") is None:
+            raise api_error(422, "pay_rate_required", "pay_rate is required to move shift to sourcing")
+        if (
+            history["from_status"] == ShiftStatus.CONFIRM
+            and payload.new_status == ShiftStatus.SOURCING
+            and "publish_at" in payload.model_fields_set
+        ):
+            shift["publish_at"] = (
+                as_aware(payload.publish_at).astimezone(timezone.utc) if payload.publish_at is not None else None
+            )
         if creates_completion_fact(payload.new_status, payload.close_reason):
             fact = storage.prepare_shift_completion(connection, shift, history["occurred_at"])
             if fact is not None:
@@ -746,7 +1288,8 @@ def create_offer_campaign(shift_id: str, payload: OfferCampaignCreate, principal
             raise HTTPException(status_code=409, detail={"code": "performer_inactive", "message": "Performer profile is not active"})
         if actor_person_id is not None and performer.get("person_id") == actor_person_id:
             raise HTTPException(status_code=409, detail={"code": "self_assignment_not_allowed", "message": "An operator cannot assign themselves to a shift"})
-        reasons = performer_readiness_reasons(performer)
+        eligibility = evaluate_performer_eligibility(performer, shift, utcnow())
+        reasons = list(dict.fromkeys(performer_readiness_reasons(performer) + eligibility["reasons"]))
         if reasons:
             raise HTTPException(
                 status_code=409,
@@ -785,6 +1328,251 @@ def create_offer_campaign(shift_id: str, payload: OfferCampaignCreate, principal
         emit("operations.shift.offer_sent", {"shiftId": shift_id, "offerId": offer["id"], "performerId": offer["performer_id"]})
     emit("operations.shift.offer_campaign_created", {"shiftId": shift_id, "campaignId": campaign["id"]})
     return {"campaign": _serialize_campaign(campaign), "offers": created_offers}
+
+
+@app.get("/shifts/available")
+def list_available_shifts(
+    response: Response = None,  # type: ignore[assignment]
+    starts_at_from: str | None = None,
+    starts_at_to: str | None = None,
+    city: str | None = None,
+    country_code: str | None = None,
+    client_id: str | None = None,
+    engagement_type: str | None = None,
+    medical_book_status: str | None = None,
+    min_rate: str | None = None,
+    eligible_only: bool = True,
+    cursor: str | None = None,
+    limit: int = 20,
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_account_not_linked", "Performer account is not linked to person_id")
+    now = utcnow()
+    explicit_from = starts_at_from is not None
+    explicit_to = starts_at_to is not None
+    starts_from = _parse_query_datetime(starts_at_from, "starts_at_from") if explicit_from else now
+    starts_to = _parse_query_datetime(starts_at_to, "starts_at_to") if explicit_to else now + CATALOG_DEFAULT_RANGE
+    if starts_to < starts_from or starts_to - starts_from > CATALOG_MAX_RANGE:
+        raise api_error(422, "invalid_period", "starts_at_to must be greater than or equal to starts_at_from and cover at most 31 days")
+    if city is not None and len(city) > 100:
+        raise api_error(422, "validation_error", "city must be at most 100 characters")
+    normalized_country = None
+    if country_code is not None:
+        normalized_country = country_code.strip().upper()
+        if len(normalized_country) != 2 or not normalized_country.isalpha():
+            raise api_error(422, "validation_error", "country_code must be an ISO-2 code")
+    normalized_client_id = validate_uuid_value(client_id, "client_id") if client_id is not None else None
+    if engagement_type is not None and engagement_type not in ENGAGEMENT_TYPES:
+        raise api_error(422, "validation_error", "engagement_type must be gph or self_employed")
+    if medical_book_status is not None and medical_book_status not in MEDICAL_BOOK_STATUSES:
+        raise api_error(422, "validation_error", "medical_book_status must be none, non_food or food")
+    min_rate_value = None
+    if min_rate is not None:
+        try:
+            min_rate_value = Decimal(str(min_rate))
+        except (InvalidOperation, ValueError, TypeError):
+            raise api_error(422, "validation_error", "min_rate must be a decimal") from None
+        if not min_rate_value.is_finite():
+            raise api_error(422, "validation_error", "min_rate must be a decimal")
+    if limit < 1 or limit > 50:
+        raise api_error(422, "validation_error", "limit must be between 1 and 50")
+    filter_hash = _catalog_filter_hash(
+        starts_at_from=utc_iso(starts_from) if explicit_from else None,
+        starts_at_to=utc_iso(starts_to) if explicit_to else None,
+        city=city,
+        country_code=normalized_country,
+        client_id=normalized_client_id,
+        engagement_type=engagement_type,
+        medical_book_status=medical_book_status,
+        min_rate=min_rate_value,
+        eligible_only=eligible_only,
+    )
+    cursor_starts_at = None
+    cursor_shift_id = None
+    if cursor is not None:
+        cursor_starts_at, cursor_shift_id = decode_catalog_cursor(cursor, filter_hash)
+    performer = storage.get_performer_by_person_id(person_id)
+    performer_id = performer["id"] if performer is not None else None
+    deadline_hours = storage.get_cancellation_deadline_hours()
+    started_at = monotonic()
+    rows = storage.list_catalog_shifts(
+        starts_at_from=starts_from,
+        starts_at_to=starts_to,
+        now=now,
+        performer=performer,
+        performer_id=performer_id,
+        city=city,
+        country_code=normalized_country,
+        client_id=normalized_client_id,
+        engagement_type=engagement_type,
+        medical_book_status=medical_book_status,
+        min_rate=min_rate_value,
+        eligible_only=eligible_only,
+        cursor_starts_at=cursor_starts_at,
+        cursor_shift_id=cursor_shift_id,
+        limit=limit,
+    )
+    metrics.record_catalog_query_duration(monotonic() - started_at)
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    items = [build_catalog_item(row, performer, now, deadline_hours) for row in page_rows]
+    if has_more and page_rows and response is not None:
+        last = page_rows[-1]
+        cursor_value = encode_catalog_cursor(last["starts_at"], str(last["id"]), filter_hash)
+        response.headers["X-Next-Cursor"] = cursor_value
+    metrics.record_catalog_request("ok")
+    logger.info(
+        "Catalog listed",
+        extra={"person_id": str(person_id), "count": len(items), "request_id": str(uuid4())},
+    )
+    return {"items": items}
+
+
+@app.get("/shifts/{shift_id}")
+def get_shift_detail(shift_id: str, principal: dict = Depends(require_principal)) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_account_not_linked", "Performer account is not linked to person_id")
+    now = utcnow()
+    performer = storage.get_performer_by_person_id(person_id)
+    performer_id = performer["id"] if performer is not None else None
+    started_at = monotonic()
+    row = storage.get_catalog_shift(shift_id, performer_id=performer_id, now=now)
+    if row is None:
+        metrics.record_catalog_query_duration(monotonic() - started_at)
+        raise api_error(404, "shift_not_found", "Shift not found")
+    deadline_hours = storage.get_cancellation_deadline_hours()
+    assignment = storage.get_shift_assignment_for_performer(shift_id, performer_id)
+    metrics.record_catalog_query_duration(monotonic() - started_at)
+    status_value = row["status"]
+    if status_value == ShiftStatus.SOURCING:
+        publish_at = row.get("publish_at")
+        if publish_at is None or as_aware(publish_at) > now:
+            raise api_error(404, "shift_not_found", "Shift not found")
+    elif status_value in SHIFT_OWNER_DETAIL_STATUSES:
+        is_owner = performer_id is not None and (
+            str(row.get("assigned_performer_id") or "") == str(performer_id)
+            or (
+                assignment is not None
+                and assignment.get("status") in ("assigned", "completed")
+                and assignment.get("removed_at") is None
+            )
+        )
+        if not is_owner:
+            raise api_error(404, "shift_not_found", "Shift not found")
+    else:
+        raise api_error(404, "shift_not_found", "Shift not found")
+    item = build_catalog_item(row, performer, now, deadline_hours)
+    item["description"] = row.get("description")
+    item["on_site_contact"] = row.get("on_site_contact")
+    item["cancellation_policy"] = {
+        "deadline_hours": deadline_hours,
+        "allowed_until": utc_iso(as_aware(row["starts_at"]) - timedelta(hours=deadline_hours)),
+    }
+    item["booking"] = build_booking_summary(assignment, row, deadline_hours)
+    metrics.record_catalog_request("ok")
+    logger.info(
+        "Catalog shift detail",
+        extra={"shift_id": str(shift_id), "person_id": str(person_id), "result_count": 1, "request_id": str(uuid4())},
+    )
+    return item
+
+
+def _validate_shift_times(
+    starts_at: datetime | None,
+    ends_at: datetime | None,
+) -> tuple[datetime, datetime]:
+    if starts_at is None or ends_at is None:
+        raise api_error(422, "validation_error", "starts_at and ends_at are required")
+    starts = as_aware(starts_at).astimezone(timezone.utc)
+    ends = as_aware(ends_at).astimezone(timezone.utc)
+    if ends <= starts:
+        raise api_error(422, "validation_error", "ends_at must be greater than starts_at")
+    return starts, ends
+
+
+@app.patch("/shifts/{shift_id}")
+def patch_shift(shift_id: str, payload: ShiftUpdate, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
+    fields = payload.model_fields_set
+    try:
+        with storage.connection() as connection:
+            shift = storage.get_shift(shift_id, for_update=True, connection=connection)
+            if shift is None:
+                raise api_error(404, "shift_not_found", "Shift not found")
+            if shift["status"] not in SHIFT_EDITABLE_STATUSES:
+                raise api_error(409, "shift_immutable", "Shift cannot be edited after A30_CHOICE")
+            updated = dict(shift)
+
+            if "starts_at" in fields or "ends_at" in fields:
+                starts_candidate = as_aware(payload.starts_at) if "starts_at" in fields and payload.starts_at is not None else shift.get("starts_at")
+                ends_candidate = as_aware(payload.ends_at) if "ends_at" in fields and payload.ends_at is not None else shift.get("ends_at")
+                starts, ends = _validate_shift_times(starts_candidate, ends_candidate)
+                ensure_open_reporting_period(starts)
+                updated["starts_at"] = starts
+                updated["ends_at"] = ends
+
+            if "publish_at" in fields:
+                updated["publish_at"] = (
+                    as_aware(payload.publish_at).astimezone(timezone.utc) if payload.publish_at is not None else None
+                )
+            if "required_engagement_type" in fields:
+                validate_shift_requirements(payload.required_engagement_type, None)
+                updated["required_engagement_type"] = payload.required_engagement_type
+            if "required_medical_book_status" in fields:
+                validate_shift_requirements(None, payload.required_medical_book_status)
+                updated["required_medical_book_status"] = payload.required_medical_book_status
+
+            pay_rate_provided = "pay_rate" in fields
+            pay_unit_provided = "pay_unit" in fields
+            pay_currency_provided = "pay_currency" in fields
+            rate_line_provided = "rate_line_id" in fields
+            if payload.rate_line_id is not None and (
+                (pay_rate_provided and payload.pay_rate is not None)
+                or (pay_unit_provided and payload.pay_unit is not None)
+                or (pay_currency_provided and payload.pay_currency is not None)
+            ):
+                raise api_error(422, "rate_source_conflict", "rate_line_id cannot be combined with explicit pay fields")
+            if rate_line_provided and payload.rate_line_id is not None:
+                rate_values = resolve_rate_line(payload.rate_line_id, shift["client_id"])
+                updated["pay_rate"] = rate_values["pay_rate"]
+                updated["pay_currency"] = rate_values["pay_currency"]
+                updated["pay_unit"] = rate_values["pay_unit"]
+                updated["rate_line_id"] = rate_values["rate_line_id"]
+            else:
+                if rate_line_provided:
+                    updated["rate_line_id"] = None
+                if pay_rate_provided:
+                    updated["pay_rate"] = (
+                        validate_positive_rate(payload.pay_rate) if payload.pay_rate is not None else None
+                    )
+                if pay_currency_provided:
+                    updated["pay_currency"] = validate_pay_currency(payload.pay_currency)
+                if pay_unit_provided:
+                    updated["pay_unit"] = validate_pay_unit(payload.pay_unit)
+                if (pay_rate_provided or pay_currency_provided or pay_unit_provided) and not rate_line_provided:
+                    updated["rate_line_id"] = None
+
+            if "description" in fields:
+                updated["description"] = payload.description
+            if "on_site_contact" in fields:
+                updated["on_site_contact"] = payload.on_site_contact
+
+            if updated.get("status") == ShiftStatus.SOURCING and updated.get("pay_rate") is None:
+                raise api_error(422, "pay_rate_required", "pay_rate is required for sourcing shift")
+            if updated.get("publish_at") is not None and updated.get("pay_rate") is None:
+                raise api_error(422, "pay_rate_required", "pay_rate is required to publish shift")
+            updated["updated_at"] = utcnow()
+            persisted = storage.update_shift(connection, updated)
+    except UniqueViolation as exc:
+        if exc.diag.constraint_name == "uq_shifts_client_start":
+            raise api_error(409, "shift_time_conflict", "Another shift for this client already starts at this time") from None
+        raise
+    return _serialize_shift_author(persisted)
 
 
 @app.get("/public/shift-offers/{token}")
@@ -920,3 +1708,106 @@ def external_assignment_stats(principal: dict = Depends(require_principal)) -> d
 def summary(principal: dict = Depends(require_principal)) -> dict:
     require_operator(principal)
     return storage.summary()
+
+
+@app.post("/operations/rate-cards", status_code=status.HTTP_201_CREATED)
+def create_rate_card(payload: RateCardCreate, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
+    if storage.get_client(payload.client_id) is None:
+        raise api_error(404, "client_not_found", "Client not found")
+    if payload.valid_to is not None and payload.valid_to < payload.valid_from:
+        raise api_error(422, "validation_error", "valid_to must be greater than or equal to valid_from")
+    now = utcnow()
+    card = storage.create_rate_card(
+        {
+            "id": str(uuid4()),
+            "client_id": payload.client_id,
+            "name": payload.name,
+            "valid_from": payload.valid_from,
+            "valid_to": payload.valid_to,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    metrics.record_rate_card_change("create")
+    return serialize_rate_card(card)
+
+
+@app.patch("/operations/rate-cards/{card_id}")
+def patch_rate_card(card_id: str, payload: RateCardUpdate, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
+    normalized_card_id = validate_uuid_value(card_id, "card_id")
+    existing = storage.get_rate_card(normalized_card_id) if normalized_card_id else None
+    if existing is None:
+        raise api_error(404, "rate_card_not_found", "Rate card not found")
+    fields = payload.model_fields_set
+    changes: dict[str, Any] = {"updated_at": utcnow()}
+    if "name" in fields:
+        if payload.name is None:
+            raise api_error(422, "validation_error", "name must not be empty")
+        changes["name"] = payload.name
+    if "valid_from" in fields:
+        if payload.valid_from is None:
+            raise api_error(422, "validation_error", "valid_from is required")
+        changes["valid_from"] = payload.valid_from
+    if "valid_to" in fields:
+        changes["valid_to"] = payload.valid_to
+    if "status" in fields:
+        if payload.status not in {"active", "archived"}:
+            raise api_error(422, "validation_error", "status must be active or archived")
+        changes["status"] = payload.status
+    resulting_from = changes.get("valid_from", existing["valid_from"])
+    resulting_to = changes.get("valid_to", existing.get("valid_to"))
+    if resulting_to is not None and resulting_to < resulting_from:
+        raise api_error(422, "validation_error", "valid_to must be greater than or equal to valid_from")
+    try:
+        card = storage.update_rate_card(normalized_card_id, changes)
+    except ActiveRateCardExistsError:
+        raise api_error(409, "active_rate_card_exists", "Client already has an active rate card") from None
+    if card is None:
+        raise api_error(404, "rate_card_not_found", "Rate card not found")
+    metrics.record_rate_card_change("update")
+    return serialize_rate_card(card)
+
+
+@app.put("/operations/rate-cards/{card_id}/lines")
+def put_rate_card_line(card_id: str, payload: RateLineUpsert, principal: dict = Depends(require_principal)) -> dict:
+    require_operator(principal)
+    normalized_card_id = validate_uuid_value(card_id, "card_id")
+    if payload.engagement_type not in ENGAGEMENT_TYPES:
+        raise api_error(422, "validation_error", "engagement_type must be gph or self_employed")
+    if payload.pay_unit not in PAY_UNITS:
+        raise api_error(422, "validation_error", "pay_unit must be shift or hour")
+    pay_rate = validate_positive_rate(payload.pay_rate)
+    try:
+        line = storage.upsert_rate_line(
+            normalized_card_id,
+            {
+                "id": str(uuid4()),
+                "engagement_type": payload.engagement_type,
+                "pay_unit": payload.pay_unit,
+                "pay_rate": pay_rate,
+            },
+        )
+    except RateCardNotFoundError:
+        raise api_error(404, "rate_card_not_found", "Rate card not found") from None
+    except RateCardArchivedError:
+        raise api_error(409, "rate_card_archived", "Rate card is archived") from None
+    metrics.record_rate_card_change("lines")
+    return serialize_rate_line(line)
+
+
+@app.patch("/operations/settings")
+def patch_operations_settings(
+    payload: dict[str, Any] = Body(...),
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_operator(principal)
+    if not isinstance(payload, dict) or set(payload.keys()) != {"cancellation_deadline_hours"}:
+        raise api_error(422, "invalid_setting", "Body must contain only cancellation_deadline_hours")
+    value = payload.get("cancellation_deadline_hours")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 720:
+        raise api_error(422, "invalid_setting", "cancellation_deadline_hours must be an integer from 1 to 720")
+    storage.set_setting("cancellation_deadline_hours", value, principal.get("user_id"))
+    metrics.record_settings_update()
+    return {"cancellation_deadline_hours": value}

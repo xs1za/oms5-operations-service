@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import json
 import logging
 from pathlib import Path
 from typing import Any, Iterator
 
 import psycopg
+from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from app.eligibility import DOCUMENTS_STATUSES, evaluate_performer_eligibility, medical_book_rank
 from app.settings import settings
 
 
@@ -22,6 +25,18 @@ logger = logging.getLogger(settings.service_name)
 ENGAGEMENT_TYPES = {"gph", "self_employed"}
 ENGAGEMENT_VALIDATION_STATUSES = {"pending", "verified", "rejected"}
 MEDICAL_BOOK_STATUSES = {"none", "non_food", "food"}
+
+
+class ActiveRateCardExistsError(Exception):
+    pass
+
+
+class RateCardArchivedError(Exception):
+    pass
+
+
+class RateCardNotFoundError(Exception):
+    pass
 FUNNEL_STAGES = {
     "PERFORMER_BLANK",
     "PERFORMER_PROFILE",
@@ -143,14 +158,15 @@ class OperationalStorage:
                 """
                 INSERT INTO clients
                     (id, name, external_id, client_type_code, parent_client_id, created_at,
-                     address, country_code, timezone, lon, lat)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     address, country_code, timezone, lon, lat, city)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     item["id"], item["name"], item.get("external_id"), item.get("client_type_code", "object"),
                     item.get("parent_client_id"), item["created_at"], item.get("address"),
                     item.get("country_code"), item.get("timezone"), item.get("lon"), item.get("lat"),
+                    item.get("city"),
                 ),
             ).fetchone()
             return normalize_row(row)  # type: ignore[return-value]
@@ -225,6 +241,22 @@ class OperationalStorage:
         }
 
     def sync_performer(self, item: dict[str, Any], created: bool) -> dict[str, Any]:
+        rating = self._rating(item.get("rating")) if item.get("rating") is not None else None
+        booking_blocked = item.get("booking_blocked") if "booking_blocked" in item else None
+        raw_block_reason = item.get("block_reason")
+        block_reason_provided = "block_reason" in item and (
+            raw_block_reason is None or isinstance(raw_block_reason, str)
+        )
+        block_reason = raw_block_reason[:64] if isinstance(raw_block_reason, str) else None
+        raw_documents_status = item.get("documents_status")
+        documents_status_valid = (
+            raw_documents_status is None
+            or (isinstance(raw_documents_status, str) and raw_documents_status in DOCUMENTS_STATUSES)
+        )
+        if "documents_status" in item and not documents_status_valid:
+            allowed_value(raw_documents_status, DOCUMENTS_STATUSES, "documents_status", item.get("person_id"))
+        documents_status_provided = "documents_status" in item and documents_status_valid
+        documents_status = raw_documents_status if documents_status_valid else None
         with self.connection() as connection:
             if created:
                 row = connection.execute(
@@ -232,8 +264,10 @@ class OperationalStorage:
                     INSERT INTO performers
                         (id, person_id, display_name, email, phone, status, source_version, synced_at,
                          engagement_type, engagement_type_validation_status, funnel_stage, medical_book_status,
-                         completed_shifts_count, first_booked_at, first_shift_completed_at, fifth_shift_completed_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         completed_shifts_count, first_booked_at, first_shift_completed_at, fifth_shift_completed_at,
+                         rating, booking_blocked, block_reason, documents_status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s)
                     RETURNING *
                     """,
                     (
@@ -247,6 +281,10 @@ class OperationalStorage:
                         parse_datetime(item.get("first_booked_at")),
                         parse_datetime(item.get("first_shift_completed_at")),
                         parse_datetime(item.get("fifth_shift_completed_at")),
+                        rating if rating is not None else Decimal("4.00"),
+                        bool(booking_blocked) if booking_blocked is not None else False,
+                        block_reason if block_reason_provided and isinstance(block_reason, str) else None,
+                        documents_status,
                     ),
                 ).fetchone()
             else:
@@ -262,7 +300,11 @@ class OperationalStorage:
                         completed_shifts_count = GREATEST(completed_shifts_count, %s),
                         first_booked_at = COALESCE(%s, first_booked_at),
                         first_shift_completed_at = COALESCE(%s, first_shift_completed_at),
-                        fifth_shift_completed_at = COALESCE(%s, fifth_shift_completed_at)
+                        fifth_shift_completed_at = COALESCE(%s, fifth_shift_completed_at),
+                        rating = COALESCE(%s, rating),
+                        booking_blocked = COALESCE(%s, booking_blocked),
+                        block_reason = CASE WHEN %s THEN %s ELSE block_reason END,
+                        documents_status = CASE WHEN %s THEN %s ELSE documents_status END
                     WHERE person_id = %s AND merged_into_performer_id IS NULL
                     RETURNING *
                     """,
@@ -277,10 +319,25 @@ class OperationalStorage:
                         parse_datetime(item.get("first_booked_at")),
                         parse_datetime(item.get("first_shift_completed_at")),
                         parse_datetime(item.get("fifth_shift_completed_at")),
+                        rating,
+                        booking_blocked if booking_blocked is not None else None,
+                        block_reason_provided,
+                        block_reason if isinstance(block_reason, str) else None,
+                        documents_status_provided,
+                        documents_status,
                         item["person_id"],
                     ),
                 ).fetchone()
             return normalize_row(row)  # type: ignore[return-value]
+
+    @staticmethod
+    def _rating(value: Any) -> Decimal | None:
+        if value is None:
+            return None
+        try:
+            return Decimal(str(value))
+        except Exception:
+            return None
 
     @staticmethod
     def _engagement_type(value: Any, person_id: int | None) -> str | None:
@@ -378,14 +435,18 @@ class OperationalStorage:
         ).fetchone()
         display_name = (payload.get("display_name") or f"Performer {person_id}")[:255]
         status = payload.get("profile_status") or payload.get("status") or "active"
+        incoming_rating = self._rating(payload.get("rating")) if payload.get("rating") is not None else None
+        incoming_blocked = payload.get("booking_blocked") if isinstance(payload.get("booking_blocked"), bool) else None
         if row is None:
             connection.execute(
                 """
                 INSERT INTO performers
                     (id, person_id, display_name, email, phone, status, source_version, synced_at,
                      engagement_type, engagement_type_validation_status, funnel_stage, medical_book_status,
-                     completed_shifts_count, first_booked_at, first_shift_completed_at, fifth_shift_completed_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     completed_shifts_count, first_booked_at, first_shift_completed_at, fifth_shift_completed_at,
+                     rating, booking_blocked, block_reason, documents_status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s)
                 """,
                 (
                     str(__import__("uuid").uuid4()), person_id, display_name, payload.get("email"),
@@ -398,16 +459,37 @@ class OperationalStorage:
                     parse_datetime(payload.get("first_booked_at")),
                     parse_datetime(payload.get("first_shift_completed_at")),
                     parse_datetime(payload.get("fifth_shift_completed_at")),
+                    incoming_rating if incoming_rating is not None else Decimal("4.00"),
+                    incoming_blocked if incoming_blocked is not None else False,
+                    payload.get("block_reason") if isinstance(payload.get("block_reason"), str) else None,
+                    allowed_value(payload.get("documents_status"), DOCUMENTS_STATUSES, "documents_status", person_id),
                 ),
             )
             return
+        raw_block_reason = payload.get("block_reason")
+        block_reason_valid = raw_block_reason is None or isinstance(raw_block_reason, str)
+        block_reason_provided = "block_reason" in payload and block_reason_valid
+        block_reason_value = raw_block_reason[:64] if isinstance(raw_block_reason, str) else None
+        raw_documents_status = payload.get("documents_status")
+        documents_status_valid = (
+            raw_documents_status is None
+            or (isinstance(raw_documents_status, str) and raw_documents_status in DOCUMENTS_STATUSES)
+        )
+        if "documents_status" in payload and not documents_status_valid:
+            allowed_value(raw_documents_status, DOCUMENTS_STATUSES, "documents_status", person_id)
+        documents_status_provided = "documents_status" in payload and documents_status_valid
+        documents_status_value = raw_documents_status if documents_status_valid else None
         connection.execute(
             """
             UPDATE performers
             SET display_name = %s, email = %s, phone = %s, status = %s, source_version = %s, synced_at = %s,
                 engagement_type = %s, engagement_type_validation_status = %s, funnel_stage = %s,
                 medical_book_status = %s, completed_shifts_count = %s, first_booked_at = %s,
-                first_shift_completed_at = %s, fifth_shift_completed_at = %s
+                first_shift_completed_at = %s, fifth_shift_completed_at = %s,
+                rating = COALESCE(%s, rating),
+                booking_blocked = COALESCE(%s, booking_blocked),
+                block_reason = CASE WHEN %s THEN %s ELSE block_reason END,
+                documents_status = CASE WHEN %s THEN %s ELSE documents_status END
             WHERE id = %s
             """,
             (
@@ -421,6 +503,12 @@ class OperationalStorage:
                 parse_datetime(payload.get("first_booked_at")) or row["first_booked_at"],
                 parse_datetime(payload.get("first_shift_completed_at")) or row["first_shift_completed_at"],
                 parse_datetime(payload.get("fifth_shift_completed_at")) or row["fifth_shift_completed_at"],
+                incoming_rating,
+                incoming_blocked,
+                block_reason_provided,
+                block_reason_value,
+                documents_status_provided,
+                documents_status_value,
                 row["id"],
             ),
         )
@@ -462,8 +550,11 @@ class OperationalStorage:
                     id, client_id, starts_at, ends_at, location, required_performers_count,
                     created_by_user_id, created_by_person_id, created_by_display_name,
                     status, assigned_performer_id, assigned_performer_person_id, close_reason,
-                    failure_reason, auto_closed, auto_close_reason, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    failure_reason, auto_closed, auto_close_reason, created_at, updated_at,
+                    publish_at, required_engagement_type, required_medical_book_status,
+                    pay_rate, pay_currency, pay_unit, rate_line_id, description, on_site_contact, version
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                          %s, %s, %s, %s, %s, %s, %s::uuid, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -472,6 +563,9 @@ class OperationalStorage:
                     item.get("created_by_display_name"), item["status"], item["assigned_performer_id"],
                     item.get("assigned_performer_person_id"), item["close_reason"], item["failure_reason"],
                     item["auto_closed"], item["auto_close_reason"], item["created_at"], item["updated_at"],
+                    item.get("publish_at"), item.get("required_engagement_type"), item.get("required_medical_book_status"),
+                    item.get("pay_rate"), item.get("pay_currency") or "RUB", item.get("pay_unit") or "shift",
+                    item.get("rate_line_id"), item.get("description"), item.get("on_site_contact"), int(item.get("version") or 0),
                 ),
             ).fetchone()
             return normalize_row(row)  # type: ignore[return-value]
@@ -490,14 +584,22 @@ class OperationalStorage:
             """
             UPDATE shifts
             SET status = %s, assigned_performer_id = %s, assigned_performer_person_id = %s, close_reason = %s,
-                failure_reason = %s, auto_closed = %s, auto_close_reason = %s, updated_at = %s
+                failure_reason = %s, auto_closed = %s, auto_close_reason = %s, updated_at = %s,
+                starts_at = %s, ends_at = %s,
+                publish_at = %s, required_engagement_type = %s, required_medical_book_status = %s,
+                pay_rate = %s, pay_currency = %s, pay_unit = %s, rate_line_id = %s::uuid,
+                description = %s, on_site_contact = %s, version = COALESCE(version, 0) + 1
             WHERE id = %s
             RETURNING *
             """,
             (
                 shift["status"], shift["assigned_performer_id"], shift.get("assigned_performer_person_id"),
                 shift["close_reason"], shift["failure_reason"], shift["auto_closed"], shift["auto_close_reason"],
-                shift["updated_at"], shift["id"],
+                shift["updated_at"], shift["starts_at"], shift["ends_at"],
+                shift.get("publish_at"), shift.get("required_engagement_type"),
+                shift.get("required_medical_book_status"), shift.get("pay_rate"), shift.get("pay_currency") or "RUB",
+                shift.get("pay_unit") or "shift", shift.get("rate_line_id"), shift.get("description"),
+                shift.get("on_site_contact"), shift["id"],
             ),
         ).fetchone()
         return normalize_row(row)  # type: ignore[return-value]
@@ -868,6 +970,328 @@ class OperationalStorage:
                 closed.append(shift["id"])
                 events.append({"shift": shift, "history": history})
         return closed, events
+
+    # ------------------------------------------------------------------
+    # Rate cards and ops settings
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rate_card_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        result = dict(row)
+        result["id"] = str(result["id"])
+        result["client_id"] = str(result["client_id"])
+        if isinstance(result.get("currency"), str):
+            result["currency"] = result["currency"].strip()
+        return result
+
+    @staticmethod
+    def _rate_line_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        result = dict(row)
+        if "id" in result:
+            result["id"] = str(result["id"])
+        if result.get("card_id") is not None:
+            result["card_id"] = str(result["card_id"])
+        if isinstance(result.get("currency"), str):
+            result["currency"] = result["currency"].strip()
+        return result
+
+    def create_rate_card(self, item: dict[str, Any]) -> dict[str, Any]:
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO client_rate_cards
+                    (id, client_id, name, currency, status, valid_from, valid_to, created_at, updated_at)
+                VALUES (%s::uuid, %s, %s, 'RUB', 'draft', %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    item["id"], item["client_id"], item["name"], item["valid_from"], item.get("valid_to"),
+                    item["created_at"], item["updated_at"],
+                ),
+            ).fetchone()
+            return self._rate_card_row(row)  # type: ignore[return-value]
+
+    def get_rate_card(self, card_id: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM client_rate_cards WHERE id = %s::uuid", (card_id,)
+            ).fetchone()
+            return self._rate_card_row(row)
+
+    def update_rate_card(self, card_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            with self.connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM client_rate_cards WHERE id = %s::uuid FOR UPDATE", (card_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                new_status = changes.get("status", row["status"])
+                if new_status == "active" and row["status"] != "active":
+                    connection.execute("SELECT id FROM clients WHERE id = %s FOR UPDATE", (row["client_id"],))
+                    other = connection.execute(
+                        """
+                        SELECT 1 FROM client_rate_cards
+                        WHERE client_id = %s AND status = 'active' AND id <> %s::uuid
+                        LIMIT 1
+                        """,
+                        (row["client_id"], card_id),
+                    ).fetchone()
+                    if other is not None:
+                        raise ActiveRateCardExistsError()
+                updated = connection.execute(
+                    """
+                    UPDATE client_rate_cards
+                    SET name = %s, valid_from = %s, valid_to = %s, status = %s, updated_at = %s
+                    WHERE id = %s::uuid
+                    RETURNING *
+                    """,
+                    (
+                        changes.get("name", row["name"]),
+                        changes.get("valid_from", row["valid_from"]),
+                        changes.get("valid_to", row["valid_to"]),
+                        new_status,
+                        changes.get("updated_at", row["updated_at"]),
+                        card_id,
+                    ),
+                ).fetchone()
+                return self._rate_card_row(updated)
+        except UniqueViolation as exc:
+            raise ActiveRateCardExistsError() from exc
+
+    def upsert_rate_line(self, card_id: str, item: dict[str, Any]) -> dict[str, Any]:
+        with self.connection() as connection:
+            card = connection.execute(
+                "SELECT * FROM client_rate_cards WHERE id = %s::uuid FOR UPDATE", (card_id,)
+            ).fetchone()
+            if card is None:
+                raise RateCardNotFoundError()
+            if card["status"] == "archived":
+                raise RateCardArchivedError()
+            row = connection.execute(
+                """
+                INSERT INTO client_rate_lines (id, card_id, engagement_type, pay_unit, pay_rate)
+                VALUES (%s::uuid, %s::uuid, %s, %s, %s)
+                ON CONFLICT (card_id, engagement_type, pay_unit)
+                DO UPDATE SET pay_rate = EXCLUDED.pay_rate
+                RETURNING *
+                """,
+                (item["id"], card_id, item["engagement_type"], item["pay_unit"], item["pay_rate"]),
+            ).fetchone()
+            return self._rate_line_row(row)  # type: ignore[return-value]
+
+    def get_rate_line(self, rate_line_id: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT l.*, c.client_id, c.currency, c.status AS card_status
+                FROM client_rate_lines l
+                JOIN client_rate_cards c ON c.id = l.card_id
+                WHERE l.id = %s::uuid
+                """,
+                (rate_line_id,),
+            ).fetchone()
+            return self._rate_line_row(row)
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self.connection() as connection:
+            row = connection.execute("SELECT value FROM ops_settings WHERE key = %s", (key,)).fetchone()
+            return row["value"] if row is not None else default
+
+    def get_cancellation_deadline_hours(self) -> int:
+        value = self.get_setting("cancellation_deadline_hours", 24)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 24
+
+    def set_setting(self, key: str, value: Any, updated_by_user_id: str | None) -> dict[str, Any]:
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO ops_settings (key, value, updated_at, updated_by_user_id)
+                VALUES (%s, %s, now(), %s)
+                ON CONFLICT (key) DO UPDATE
+                SET value = EXCLUDED.value,
+                    updated_at = now(),
+                    updated_by_user_id = EXCLUDED.updated_by_user_id
+                RETURNING *
+                """,
+                (key, json_value(value), updated_by_user_id),
+            ).fetchone()
+            return dict(row)
+
+    # ------------------------------------------------------------------
+    # Catalog queries
+    # ------------------------------------------------------------------
+    CATALOG_SELECT = """
+        WITH RECURSIVE client_tree AS (
+            SELECT id AS leaf_id, id AS node_id, parent_client_id
+            FROM clients
+            UNION ALL
+            SELECT ct.leaf_id, c.id, c.parent_client_id
+            FROM client_tree ct
+            JOIN clients c ON c.id = ct.parent_client_id
+        ),
+        client_root AS (
+            SELECT ct.leaf_id AS client_id, c.name AS root_name
+            FROM client_tree ct
+            JOIN clients c ON c.id = ct.node_id
+            WHERE c.parent_client_id IS NULL
+        )
+        SELECT s.id, s.client_id, s.status, s.starts_at, s.ends_at, s.publish_at,
+               s.description, s.on_site_contact, s.close_reason, s.failure_reason,
+               s.assigned_performer_id,
+               s.required_engagement_type, s.required_medical_book_status,
+               s.pay_rate, s.pay_currency, s.pay_unit, s.rate_line_id,
+               c.name AS object_name, COALESCE(cr.root_name, c.name) AS client_name,
+               c.address, c.city, c.country_code, c.lat, c.lon, c.timezone,
+               EXISTS (
+                   SELECT 1 FROM shift_assignments sa
+                   WHERE sa.shift_id = s.id AND sa.status = 'assigned'
+               ) AS has_active_assignment,
+               EXISTS (
+                   SELECT 1 FROM shift_assignments sa
+                   WHERE sa.shift_id = s.id AND sa.status = 'assigned'
+                     AND sa.performer_id = %s AND sa.removed_at IS NULL
+               ) AS booked_by_me,
+               ao.id AS active_offer_id, ao.expires_at AS active_offer_expires_at
+        FROM shifts s
+        JOIN clients c ON c.id = s.client_id
+        LEFT JOIN client_root cr ON cr.client_id = c.id
+        LEFT JOIN LATERAL (
+            SELECT o.id, o.expires_at
+            FROM shift_offers o
+            WHERE o.shift_id = s.id
+              AND o.performer_id = %s
+              AND o.status IN ('sent', 'viewed')
+              AND o.expires_at > %s
+            ORDER BY o.expires_at DESC, o.id DESC
+            LIMIT 1
+        ) ao ON TRUE
+    """
+
+    def list_catalog_shifts(
+        self,
+        *,
+        starts_at_from: datetime,
+        starts_at_to: datetime,
+        now: datetime,
+        performer: dict[str, Any] | None,
+        performer_id: str | None,
+        city: str | None,
+        country_code: str | None,
+        client_id: str | None,
+        engagement_type: str | None,
+        medical_book_status: str | None,
+        min_rate: Decimal | None,
+        eligible_only: bool,
+        cursor_starts_at: datetime | None,
+        cursor_shift_id: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if eligible_only:
+            if performer is None:
+                return []
+            probe = evaluate_performer_eligibility(
+                performer,
+                {"required_engagement_type": None, "required_medical_book_status": None},
+                now,
+            )
+            if not probe["can_book"]:
+                return []
+
+        params: list[Any] = [performer_id or "", performer_id or "", now]
+        conditions = [
+            "s.status = 'A20_SOURCING'",
+            "s.publish_at IS NOT NULL",
+            "s.publish_at <= %s",
+        ]
+        params.append(now)
+        conditions.extend(["s.starts_at >= %s", "s.starts_at <= %s"])
+        params.extend([starts_at_from, starts_at_to])
+        if city is not None:
+            conditions.append("c.city = %s")
+            params.append(city)
+        if country_code is not None:
+            conditions.append("c.country_code = %s")
+            params.append(country_code)
+        if client_id is not None:
+            conditions.append("s.client_id = %s")
+            params.append(client_id)
+        if engagement_type is not None:
+            conditions.append("s.required_engagement_type = %s")
+            params.append(engagement_type)
+        if medical_book_status == "none":
+            conditions.append("(s.required_medical_book_status IS NULL OR s.required_medical_book_status = 'none')")
+        elif medical_book_status == "non_food":
+            conditions.append(
+                "(s.required_medical_book_status IS NULL OR s.required_medical_book_status IN ('none', 'non_food'))"
+            )
+        if min_rate is not None:
+            conditions.append("s.pay_rate >= %s")
+            params.append(min_rate)
+        if eligible_only:
+            conditions.append("(s.required_engagement_type IS NULL OR s.required_engagement_type = %s)")
+            params.append(performer.get("engagement_type"))
+            conditions.append(
+                """
+                (s.required_medical_book_status IS NULL
+                 OR s.required_medical_book_status = 'none'
+                 OR (CASE s.required_medical_book_status
+                        WHEN 'non_food' THEN 1
+                        WHEN 'food' THEN 2
+                        ELSE 0 END) <= %s)
+                """
+            )
+            params.append(medical_book_rank(performer.get("medical_book_status")))
+        if cursor_starts_at is not None and cursor_shift_id is not None:
+            conditions.append("(s.starts_at, s.id) > (%s, %s)")
+            params.extend([cursor_starts_at, cursor_shift_id])
+        params.append(limit + 1)
+        query = (
+            self.CATALOG_SELECT
+            + " WHERE "
+            + " AND ".join(conditions)
+            + " ORDER BY s.starts_at ASC, s.id ASC LIMIT %s"
+        )
+        with self.connection() as connection:
+            rows = connection.execute(query, params).fetchall()
+            return [normalize_row(row) for row in rows]  # type: ignore[misc]
+
+    def get_catalog_shift(
+        self,
+        shift_id: str,
+        *,
+        performer_id: str | None,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        query = self.CATALOG_SELECT + " WHERE s.id = %s"
+        with self.connection() as connection:
+            row = connection.execute(
+                query, (performer_id or "", performer_id or "", now, shift_id)
+            ).fetchone()
+            return normalize_row(row)
+
+    def get_shift_assignment_for_performer(
+        self, shift_id: str, performer_id: str | None
+    ) -> dict[str, Any] | None:
+        if not performer_id:
+            return None
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM shift_assignments
+                WHERE shift_id = %s AND performer_id = %s
+                ORDER BY assigned_at DESC, id DESC
+                LIMIT 1
+                """,
+                (shift_id, performer_id),
+            ).fetchone()
+            return normalize_row(row)
 
     def summary(self) -> dict[str, int]:
         with self.connection() as connection:
