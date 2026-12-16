@@ -3,10 +3,14 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     service_name: str = "OMS5"
+    app_env: str = "dev"
     root_path: str = ""
     kafka_bootstrap_servers: str = "kafka.oms.svc.cluster.local:9092"
     oms1_auth_base_url: str = "http://oms1.oms.svc.cluster.local"
     oms1_jwks_url: str = ""
+    oms2_internal_base_url: str = "http://oms2.oms.svc.cluster.local"
+    oms2_request_timeout_seconds: float = 2.0
+    oms2_booking_cache_ttl_seconds: float = 5.0
     jwt_issuer: str = "urn:it-spectr:oms1"
     jwt_audience: str = "oms-api"
     jwt_leeway_seconds: int = 30
@@ -20,6 +24,13 @@ class Settings(BaseSettings):
     enable_funnel_outbox: str = "true"
     funnel_outbox_batch_size: int = 100
     funnel_outbox_poll_interval: float = 1.0
+    outbox_batch_size: int = 100
+    outbox_max_attempts: int = 10
+    outbox_poll_interval: float = 1.0
+    offer_url_encryption_key: str = ""
+    offer_url_encryption_key_previous: str = ""
+    offer_url_retention_days: int = 7
+    offer_link_base_url: str = "https://api.oms.test"
 
 
 settings = Settings()

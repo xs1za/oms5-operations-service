@@ -243,3 +243,76 @@ def require_internal_token(x_service_token: str | None = Header(default=None, al
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "internal_service_token_required", "message": "A valid internal service token is required"},
         )
+
+def _decode_rs256(token: str, *, audience: str, require_uid: bool) -> dict[str, Any]:
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise _invalid_token("Malformed bearer token") from exc
+    if header.get("alg") != "RS256":
+        raise _invalid_token("Unsupported token algorithm")
+    kid = header.get("kid")
+    if not kid:
+        raise _invalid_token("Token has no key id")
+    key = _get_signing_key(str(kid))
+    required = ["exp", "iat", "iss", "aud", "sub", "typ"]
+    if require_uid:
+        required.append("uid")
+    try:
+        return jwt.decode(
+            token,
+            key,
+            algorithms=["RS256"],
+            audience=audience,
+            issuer=settings.jwt_issuer,
+            leeway=settings.jwt_leeway_seconds,
+            options={"require": required},
+        )
+    except jwt.PyJWTError as exc:
+        logger.info("Token validation failed", extra={"reason": type(exc).__name__})
+        raise _invalid_token() from exc
+
+
+def verify_service_token(token: str, *, audience: str, subject: str, required_scope: str) -> dict[str, Any]:
+    """Validate an OMS1-issued service JWT locally and enforce subject/scope."""
+    claims = _decode_rs256(token, audience=audience, require_uid=False)
+    if claims.get("typ") != "service":
+        raise _invalid_token("A service token is required")
+    if claims.get("sub") != subject:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "scope_required", "message": f"Required service {subject}"},
+        )
+    scopes_value = claims.get("scopes")
+    if isinstance(scopes_value, str):
+        scopes = scopes_value.split()
+    elif isinstance(scopes_value, list):
+        scopes = [str(scope) for scope in scopes_value]
+    else:
+        raise _invalid_token("Token has no valid scopes")
+    if required_scope not in scopes:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "scope_required", "message": f"Required scope: {required_scope}"},
+        )
+    return {
+        "type": "service",
+        "subject": claims.get("sub"),
+        "scopes": scopes,
+        "audience": claims.get("aud"),
+        "claims": claims,
+    }
+
+
+def require_oms4_delivery_token(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "invalid_token", "message": "Missing or malformed bearer token"},
+        )
+    return verify_service_token(
+        authorization[len("Bearer "):],
+        audience="OMS4",
+        subject="OMS4",
+        required_scope="offers:delivery",
+    )

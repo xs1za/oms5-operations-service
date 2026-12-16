@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+from threading import Event
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaError, TopicPartition
@@ -36,7 +36,8 @@ def apply_person_message(event: dict[str, Any]) -> str:
     return storage.apply_person_event(event)
 
 
-def run_person_consumer() -> None:
+def run_person_consumer(stop_event: Event | None = None) -> None:
+    stop = stop_event or Event()
     consumer = Consumer(
         {
             "bootstrap.servers": settings.kafka_bootstrap_servers,
@@ -48,7 +49,7 @@ def run_person_consumer() -> None:
     consumer.subscribe([TOPIC])
     logger.info("Started OMS5 Kafka consumer for %s", TOPIC)
     try:
-        while True:
+        while not stop.is_set():
             message = consumer.poll(1.0)
             if message is None:
                 continue
@@ -71,15 +72,16 @@ def run_person_consumer() -> None:
                     extra={"event_id": event.get("event_id")},
                 )
                 consumer.seek(TopicPartition(message.topic(), message.partition(), message.offset()))
-                time.sleep(RETRY_DELAY_SECONDS)
+                stop.wait(RETRY_DELAY_SECONDS)
                 continue
 
             if result == "gap":
                 _log_gap(event)
                 consumer.seek(TopicPartition(message.topic(), message.partition(), message.offset()))
-                time.sleep(RETRY_DELAY_SECONDS)
+                stop.wait(RETRY_DELAY_SECONDS)
                 continue
 
             consumer.commit(message=message, asynchronous=False)
     finally:
         consumer.close()
+        logger.info("Stopped OMS5 Kafka consumer for %s", TOPIC)
