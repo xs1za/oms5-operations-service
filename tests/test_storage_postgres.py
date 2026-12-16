@@ -17,6 +17,11 @@ class OperationalStoragePostgresTest(unittest.TestCase):
 
         settings.database_url = DATABASE_URL
         storage.migrate()
+        from app import booking_state
+
+        booking_state.get_booking_state = lambda pid: {
+            "person_id": str(pid), "booking_blocked": False, "rating": 4.0, "block_reason": None,
+        }
         cls.storage = storage
 
     def setUp(self):
@@ -187,7 +192,18 @@ class OperationalStoragePostgresTest(unittest.TestCase):
 
         with self.storage.connection() as connection:
             facts = connection.execute(
-                "SELECT event_type, person_id, assignment_id, payload, published_at FROM operations_outbox WHERE assignment_id = %s",
+                """
+                SELECT event_type, person_id, assignment_id, payload, published_at, aggregate_version
+                FROM operations_outbox
+                WHERE assignment_id = %s AND topic = 'operations.performer.v1'
+                """,
+                (result["assignment"]["id"],),
+            ).fetchall()
+            shift_events = connection.execute(
+                """
+                SELECT event_type FROM operations_outbox
+                WHERE assignment_id = %s AND topic = 'operations.shift.v1'
+                """,
                 (result["assignment"]["id"],),
             ).fetchall()
             snapshot = connection.execute(
@@ -212,19 +228,25 @@ class OperationalStoragePostgresTest(unittest.TestCase):
         self.assertEqual(facts[0]["payload"]["aggregate_type"], "performer")
         self.assertEqual(facts[0]["payload"]["aggregate_id"], str(self.person_ids[0]))
         self.assertEqual(facts[0]["payload"]["payload"]["engagement_type"], "self_employed")
-        self.assertNotIn("aggregate_version", facts[0]["payload"])
+        self.assertEqual(facts[0]["payload"]["aggregate_version"], facts[0]["aggregate_version"])
+        self.assertEqual([row["event_type"] for row in shift_events], ["operations.shift.assigned"])
         self.assertEqual(snapshot["engagement_type"], "self_employed")
         self.assertIsNone(snapshot["completed_at"])
         self.assertEqual(shift_row["assigned_performer_person_id"], self.person_ids[0])
         self.assertIsNone(duplicate)
 
     def test_repeated_accept_does_not_publish_second_fact(self):
-        self.accept_first_offer()
+        first = self.accept_first_offer()
         second = self.accept_first_offer()
         self.assertTrue(second["conflict"])
         with self.storage.connection() as connection:
             count = connection.execute(
-                "SELECT count(*) AS count FROM operations_outbox WHERE person_id = %s", (self.person_ids[0],)
+                """
+                SELECT count(*) AS count FROM operations_outbox
+                WHERE person_id = %s AND topic = 'operations.performer.v1'
+                  AND event_type = 'operations.shift.assigned' AND assignment_id = %s
+                """,
+                (self.person_ids[0], first["assignment"]["id"]),
             ).fetchone()["count"]
         self.assertEqual(count, 1)
 
@@ -254,7 +276,11 @@ class OperationalStoragePostgresTest(unittest.TestCase):
                 "SELECT completed_at FROM shift_assignments WHERE id = %s", (accepted["assignment"]["id"],)
             ).fetchone()["completed_at"]
             facts = connection.execute(
-                "SELECT event_type, payload FROM operations_outbox WHERE assignment_id = %s ORDER BY created_at",
+                """
+                SELECT event_type, payload FROM operations_outbox
+                WHERE assignment_id = %s AND topic = 'operations.performer.v1'
+                ORDER BY aggregate_version
+                """,
                 (accepted["assignment"]["id"],),
             ).fetchall()
         self.assertIsNotNone(completed_at)
@@ -276,6 +302,11 @@ class OperationalStoragePostgresTest(unittest.TestCase):
         def unavailable():
             raise RuntimeError("kafka unavailable")
 
+        with self.storage.connection() as connection:
+            connection.execute(
+                "DELETE FROM operations_outbox WHERE NOT (assignment_id = %s AND topic = 'operations.performer.v1')",
+                (accepted["assignment"]["id"],),
+            )
         published = dispatch_outbox_once(producer_factory=unavailable)
         self.assertEqual(published, 0)
         with self.storage.connection() as connection:

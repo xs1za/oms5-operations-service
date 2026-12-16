@@ -10,11 +10,12 @@ import logging
 import os
 from secrets import token_urlsafe
 from secrets import compare_digest
+from threading import Event, Thread
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.exception_handlers import (
     http_exception_handler as default_http_exception_handler,
     request_validation_exception_handler as default_request_validation_exception_handler,
@@ -26,26 +27,29 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from threading import Thread
 
 from app import metrics
 from app.auth import (
     OPS_ROLES,
     principal_person_id,
     require_internal_token,
+    require_oms4_delivery_token,
     require_operator,
     require_performer,
     require_principal,
     require_service_token,
 )
 from app.eligibility import DOCUMENTS_STATUSES, evaluate_performer_eligibility
-from app.funnel_outbox import enqueue_fact, funnel_outbox_enabled, run_funnel_outbox
+from app import outbox as outbox_module
+from app.crypto import validate_offer_url_encryption_key
+from app.funnel_outbox import funnel_outbox_enabled, run_funnel_outbox
 from app.healthcheck.router import router as healthcheck_router
 from app.kafka import publish_event
 from app.person_consumer import run_person_consumer
 from app.settings import settings
 from app.storage import (
     ActiveRateCardExistsError,
+    BookingError,
     RateCardArchivedError,
     RateCardNotFoundError,
     storage,
@@ -134,6 +138,7 @@ class FailureReason(StrEnum):
     CLIENT_REJECTED = "client_rejected"
     TIMESHEET_INVALID = "timesheet_invalid"
     MANUAL_ADMIN_DECISION = "manual_admin_decision"
+    CLIENT_TIMESHEET_MISSING = "client_timesheet_missing"
 
 
 class OfferStatus(StrEnum):
@@ -207,7 +212,13 @@ READY_FUNNEL_STAGES = {
     "PERFORMER_FIRST_SHIFT_COMPLETED",
     "PERFORMER_FIFTH_SHIFT_COMPLETED",
 }
-PUBLIC_OFFER_HIDDEN_FIELDS = {"token_hash", "responded_at"}
+PUBLIC_OFFER_HIDDEN_FIELDS = {
+    "token_hash",
+    "responded_at",
+    "delivery_url_encrypted",
+    "notification_requested_at",
+    "version",
+}
 PUBLIC_PERFORMER_HIDDEN_FIELDS = {
     "engagement_type_validation_status",
     "funnel_stage",
@@ -450,6 +461,48 @@ class OfferCampaignCreate(BaseModel):
         return value
 
 
+class BookingCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class BookingCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason_code: str
+    comment: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reason_code")
+    @classmethod
+    def validate_reason_code(cls, value: str) -> str:
+        if value not in {"schedule_conflict", "illness", "transport", "family_reasons", "other"}:
+            raise ValueError("reason_code must be schedule_conflict, illness, transport, family_reasons or other")
+        return value
+
+
+class AbsenceDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: str
+    comment: str | None = Field(default=None, max_length=500)
+
+    @field_validator("decision")
+    @classmethod
+    def validate_decision(cls, value: str) -> str:
+        if value not in {"confirmed", "rejected"}:
+            raise ValueError("decision must be confirmed or rejected")
+        return value
+
+
+class OutcomeCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    close_reason: str
+    failure_reason: str | None = None
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class InternalShiftRead(BaseModel):
     id: str
     client_id: str
@@ -475,6 +528,10 @@ class TimesheetCreate(BaseModel):
     hours: float = Field(gt=0, le=24)
 
 
+_worker_stop_event: Event | None = None
+_worker_threads: list[Thread] = []
+
+
 @app.get("/metrics", include_in_schema=False)
 def metrics_endpoint() -> Response:
     return Response(content=generate_latest(metrics.METRICS_REGISTRY), media_type=CONTENT_TYPE_LATEST)
@@ -482,11 +539,28 @@ def metrics_endpoint() -> Response:
 
 @app.on_event("startup")
 def initialize_database() -> None:
+    global _worker_stop_event
+    validate_offer_url_encryption_key()
     storage.migrate()
+    _worker_stop_event = Event()
+    _worker_threads.clear()
     if os.environ.get("ENABLE_PERSON_CONSUMER", "true").lower() not in {"0", "false", "no"}:
-        Thread(target=run_person_consumer, daemon=True).start()
+        thread = Thread(target=run_person_consumer, kwargs={"stop_event": _worker_stop_event}, daemon=False)
+        thread.start()
+        _worker_threads.append(thread)
     if funnel_outbox_enabled():
-        Thread(target=run_funnel_outbox, daemon=True).start()
+        thread = Thread(target=run_funnel_outbox, kwargs={"stop_event": _worker_stop_event}, daemon=False)
+        thread.start()
+        _worker_threads.append(thread)
+
+
+@app.on_event("shutdown")
+def shutdown_workers() -> None:
+    if _worker_stop_event is not None:
+        _worker_stop_event.set()
+    for thread in list(_worker_threads):
+        thread.join(timeout=15.0)
+    _worker_threads.clear()
 
 
 def utcnow() -> datetime:
@@ -750,6 +824,79 @@ def api_error(status_code: int, code: str, message: str | None = None, **extra: 
         detail["message"] = message
     detail.update(extra)
     return HTTPException(status_code=status_code, detail=detail)
+
+
+def raise_booking_error(exc: BookingError) -> None:
+    raise HTTPException(status_code=exc.status_code, detail=exc.detail())
+
+
+def validate_idempotency_key(value: str | None) -> str:
+    if not value or not str(value).strip():
+        raise api_error(422, "validation_error", "Idempotency-Key header is required")
+    normalized = str(value).strip()
+    try:
+        UUID(normalized)
+    except (ValueError, TypeError, AttributeError):
+        raise api_error(422, "validation_error", "Idempotency-Key header must be a UUID") from None
+    return normalized
+
+
+def idempotency_request_hash(parts: dict[str, Any]) -> str:
+    encoded = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _money_payload(rate: Any, currency: Any, unit: Any, total: Any) -> dict[str, Any]:
+    currency_value = currency.strip() if isinstance(currency, str) else (currency or "RUB")
+    return {
+        "rate": _money_string(rate),
+        "currency": currency_value,
+        "unit": unit,
+        "total": _money_string(total),
+    }
+
+
+def _build_booking_response(
+    connection,
+    result: dict[str, Any],
+    performer: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    assignment = result["assignment"]
+    shift = result["shift"]
+    deadline_hours = int(storage._get_setting_conn(connection, "cancellation_deadline_hours", 24) or 24)
+    catalog_row = storage.get_catalog_shift(
+        str(shift["id"]),
+        performer_id=str(performer["id"]),
+        now=now,
+        connection=connection,
+    )
+    catalog_item = build_catalog_item(catalog_row, performer, now, deadline_hours) if catalog_row else {
+        "shift_id": str(shift["id"]),
+        "status": shift["status"],
+        "starts_at": utc_iso(as_aware(shift["starts_at"])),
+        "ends_at": utc_iso(as_aware(shift["ends_at"])),
+    }
+    starts_at = as_aware(shift["starts_at"])
+    return {
+        "booking_id": str(assignment["id"]),
+        "shift_id": str(shift["id"]),
+        "status": "booked",
+        "source": result.get("source") or assignment.get("source") or "catalog",
+        "booked_at": utc_iso(as_aware(assignment["assigned_at"])),
+        "engagement_type": assignment.get("engagement_type"),
+        "shift": catalog_item,
+        "pay": _money_payload(
+            assignment.get("pay_rate"),
+            assignment.get("pay_currency"),
+            assignment.get("pay_unit"),
+            assignment.get("pay_total"),
+        ),
+        "cancellation": {
+            "allowed_until": utc_iso(starts_at - timedelta(hours=deadline_hours)),
+            "deadline_hours": deadline_hours,
+        },
+    }
 
 
 def validate_positive_rate(value: Any) -> Decimal:
@@ -1243,16 +1390,83 @@ def transition_shift(shift_id: str, payload: ShiftTransition, principal: dict = 
             shift["publish_at"] = (
                 as_aware(payload.publish_at).astimezone(timezone.utc) if payload.publish_at is not None else None
             )
-        if creates_completion_fact(payload.new_status, payload.close_reason):
-            fact = storage.prepare_shift_completion(connection, shift, history["occurred_at"])
-            if fact is not None:
-                enqueue_fact(connection, **fact)
+        explicit_version: int | None = None
+        try:
+            if history["from_status"] == ShiftStatus.CHOICE and payload.new_status == ShiftStatus.SOURCING:
+                cancelled = storage.cancel_active_assignment_tx(
+                    connection,
+                    shift,
+                    cancelled_by="operator",
+                    reason_code=(payload.reason or "operator_reassignment")[:64],
+                    now=history["occurred_at"],
+                    actor_user_id=actor_user_id,
+                    actor_person_id=actor_person_id,
+                    actor_display_name=actor_display_name,
+                    clear_shift_assignment=True,
+                )
+                if cancelled is not None:
+                    explicit_version = int(cancelled["shift_version"])
+                    history["metadata"] = {"cancelled_by": "operator"}
+            if payload.new_status == ShiftStatus.CLOSED and str(payload.close_reason) in {CloseReason.CANCELED, CloseReason.DELETED}:
+                cancelled = storage.cancel_active_assignment_tx(
+                    connection,
+                    shift,
+                    cancelled_by="system",
+                    reason_code=str(payload.close_reason)[:64],
+                    now=history["occurred_at"],
+                    actor_user_id=actor_user_id,
+                    actor_person_id=actor_person_id,
+                    actor_display_name=actor_display_name,
+                    clear_shift_assignment=False,
+                )
+                if cancelled is not None:
+                    explicit_version = int(cancelled["shift_version"])
+            if creates_completion_fact(payload.new_status, payload.close_reason):
+                fact = storage.prepare_shift_completion(connection, shift, history["occurred_at"])
+                if fact is not None:
+                    events = [
+                        {
+                            "topic": outbox_module.TOPIC_SHIFT,
+                            "aggregate_type": "shift",
+                            "aggregate_id": shift_id,
+                            "event_type": "operations.shift.completed",
+                            "payload": {
+                                "assignment_id": fact["assignment_id"],
+                                "person_id": fact["person_id"],
+                                "performer_id": fact["performer_id"],
+                                "shift_id": shift_id,
+                                "completed_at": utc_iso(history["occurred_at"]),
+                            },
+                            "person_id": fact["person_id"],
+                            "assignment_id": fact["assignment_id"],
+                            "occurred_at": history["occurred_at"],
+                            "current_version": shift.get("version"),
+                            "mirror": "shift",
+                        },
+                        {
+                            "topic": outbox_module.TOPIC_PERFORMER,
+                            "aggregate_type": "performer",
+                            "aggregate_id": str(fact["person_id"]),
+                            "event_type": "operations.shift.completed",
+                            "payload": fact["payload"],
+                            "person_id": fact["person_id"],
+                            "assignment_id": fact["assignment_id"],
+                            "occurred_at": history["occurred_at"],
+                        },
+                    ]
+                    versions = storage._emit_events(connection, events)
+                    explicit_version = int(versions[(outbox_module.TOPIC_SHIFT, "shift", shift_id)])
+        except BookingError as exc:
+            raise_booking_error(exc)
         shift["status"] = payload.new_status
         shift["updated_at"] = utcnow()
         if payload.new_status == ShiftStatus.CLOSED:
             shift["close_reason"] = payload.close_reason
             shift["failure_reason"] = payload.failure_reason
-        shift = storage.update_shift(connection, shift)
+        if explicit_version is not None:
+            shift = storage.update_shift(connection, shift, explicit_version=explicit_version)
+        else:
+            shift = storage.update_shift(connection, shift)
         history = storage.insert_history(connection, history)
     emit_shift_status_changed(shift_id, history["from_status"], history["to_status"], history["reason"], history["correlation_id"])
     if payload.new_status == ShiftStatus.CLOSED:
@@ -1270,63 +1484,136 @@ def get_shift_history(shift_id: str) -> list[dict]:
 @app.post("/shifts/{shift_id}/offer-campaigns")
 def create_offer_campaign(shift_id: str, payload: OfferCampaignCreate, principal: dict = Depends(require_principal)) -> dict:
     require_operator(principal)
-    shift = storage.get_shift(shift_id)
-    if shift is None:
-        raise HTTPException(status_code=404, detail={"code": "shift_not_found"})
-    if shift["status"] != ShiftStatus.SOURCING:
-        raise HTTPException(status_code=409, detail={"code": "shift_not_sourcing"})
-    missing = [performer_id for performer_id in payload.performer_ids if storage.get_performer(performer_id) is None]
-    if missing:
-        raise HTTPException(status_code=404, detail={"code": "performers_not_found", "performerIds": missing})
-
-    performers = [storage.get_performer(performer_id) for performer_id in payload.performer_ids]
     actor_person_id = principal_person_id(principal)
-    for performer in performers:
-        if performer.get("merged_into_performer_id"):
-            raise HTTPException(status_code=409, detail={"code": "performer_merged", "message": "Merged performer profiles cannot receive new offers"})
-        if performer.get("status") not in (None, "active"):
-            raise HTTPException(status_code=409, detail={"code": "performer_inactive", "message": "Performer profile is not active"})
-        if actor_person_id is not None and performer.get("person_id") == actor_person_id:
-            raise HTTPException(status_code=409, detail={"code": "self_assignment_not_allowed", "message": "An operator cannot assign themselves to a shift"})
-        eligibility = evaluate_performer_eligibility(performer, shift, utcnow())
-        reasons = list(dict.fromkeys(performer_readiness_reasons(performer) + eligibility["reasons"]))
-        if reasons:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "performer_not_ready",
-                    "message": "Performer is not ready for offers",
-                    "performer_id": performer["id"],
-                    "person_id": _person_id_str(performer.get("person_id")),
-                    "reasons": reasons,
-                },
-            )
+    now = utcnow()
+    with storage.connection() as connection:
+        shift = storage.get_shift(shift_id, for_update=True, connection=connection)
+        if shift is None:
+            raise HTTPException(status_code=404, detail={"code": "shift_not_found"})
+        if shift["status"] != ShiftStatus.SOURCING:
+            raise HTTPException(status_code=409, detail={"code": "shift_not_sourcing"})
+        performer_rows = {
+            str(row["id"]): row
+            for row in connection.execute(
+                "SELECT * FROM performers WHERE id = ANY(%s)", (list(payload.performer_ids),)
+            ).fetchall()
+        }
+        missing = [performer_id for performer_id in payload.performer_ids if performer_id not in performer_rows]
+        if missing:
+            raise HTTPException(status_code=404, detail={"code": "performers_not_found", "performerIds": missing})
+        performers = [dict(performer_rows[performer_id]) for performer_id in payload.performer_ids]
+        for performer in performers:
+            performer = dict(performer)
+            if performer.get("merged_into_performer_id"):
+                raise HTTPException(status_code=409, detail={"code": "performer_merged", "message": "Merged performer profiles cannot receive new offers"})
+            if performer.get("status") not in (None, "active"):
+                raise HTTPException(status_code=409, detail={"code": "performer_inactive", "message": "Performer profile is not active"})
+            if actor_person_id is not None and performer.get("person_id") == actor_person_id:
+                raise HTTPException(status_code=409, detail={"code": "self_assignment_not_allowed", "message": "An operator cannot assign themselves to a shift"})
+            eligibility = evaluate_performer_eligibility(performer, shift, now)
+            reasons = list(dict.fromkeys(performer_readiness_reasons(performer) + eligibility["reasons"]))
+            if reasons:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "performer_not_ready",
+                        "message": "Performer is not ready for offers",
+                        "performer_id": performer["id"],
+                        "person_id": _person_id_str(performer.get("person_id")),
+                        "reasons": reasons,
+                    },
+                )
 
-    campaign = {
-        "id": str(uuid4()),
-        "shift_id": shift_id,
-        "status": CampaignStatus.SENT,
-        "created_by_user_id": principal.get("user_id"),
-        "created_by_person_id": actor_person_id,
-        "created_by_display_name": principal.get("display_name"),
-        "created_at": utcnow(),
-    }
-    offers = []
-    response_tokens = []
-    for performer_id in payload.performer_ids:
-        raw_token = token_urlsafe(32)
-        response_tokens.append(raw_token)
-        offers.append({
-            "id": str(uuid4()), "campaign_id": campaign["id"], "shift_id": shift_id,
-            "performer_id": performer_id, "status": OfferStatus.SENT, "token_hash": token_hash(raw_token),
-            "expires_at": shift["starts_at"], "sent_at": utcnow(), "responded_at": None,
-        })
-    stored_offers = storage.create_campaign(campaign, offers)
+        campaign = {
+            "id": str(uuid4()),
+            "shift_id": shift_id,
+            "status": CampaignStatus.SENT,
+            "created_by_user_id": principal.get("user_id"),
+            "created_by_person_id": actor_person_id,
+            "created_by_display_name": principal.get("display_name"),
+            "created_at": now,
+        }
+        catalog_row = storage.get_catalog_shift(
+            shift_id, performer_id=None, now=now, connection=connection
+        )
+        deadline_hours = int(storage._get_setting_conn(connection, "cancellation_deadline_hours", 24) or 24)
+        if catalog_row is not None:
+            catalog_item = build_catalog_item(catalog_row, None, now, deadline_hours)
+            pay_summary = catalog_item["pay"]
+            shift_summary = {
+                "starts_at": catalog_item["starts_at"],
+                "ends_at": catalog_item["ends_at"],
+                "timezone": catalog_item["timezone"],
+                "client_name": catalog_item["client"]["name"],
+                "object_name": catalog_item["client"]["object_name"],
+                "address": catalog_item["location"]["address"],
+                "pay": pay_summary,
+            }
+        else:
+            shift_summary = {
+                "starts_at": utc_iso(as_aware(shift["starts_at"])),
+                "ends_at": utc_iso(as_aware(shift["ends_at"])),
+                "timezone": CATALOG_DEFAULT_TIMEZONE,
+                "client_name": None,
+                "object_name": None,
+                "address": None,
+                "pay": _money_payload(
+                    shift.get("pay_rate"), shift.get("pay_currency"), shift.get("pay_unit"),
+                    calculate_pay_total(
+                        Decimal(str(shift["pay_rate"])) if shift.get("pay_rate") is not None else Decimal("0"),
+                        shift.get("pay_unit") or "shift",
+                        shift["starts_at"],
+                        shift["ends_at"],
+                    ) if shift.get("pay_rate") is not None else None,
+                ),
+            }
+        offers = []
+        delivery_events = []
+        response_tokens = []
+        base_offer_url = settings.offer_link_base_url.rstrip("/")
+        for performer in performers:
+            raw_token = token_urlsafe(32)
+            response_tokens.append(raw_token)
+            offer_id = str(uuid4())
+            capability_url = f"{base_offer_url}/v1/shift-offers/{raw_token}"
+            offer_row = {
+                "id": offer_id,
+                "campaign_id": campaign["id"],
+                "shift_id": shift_id,
+                "performer_id": str(performer["id"]),
+                "status": OfferStatus.SENT,
+                "token_hash": token_hash(raw_token),
+                "expires_at": shift["starts_at"],
+                "sent_at": now,
+                "responded_at": None,
+                "version": 1,
+                "delivery_url_encrypted": storage.encrypt_offer_url(capability_url),
+                "notification_requested_at": now,
+            }
+            offers.append(offer_row)
+            delivery_events.append({
+                "topic": outbox_module.TOPIC_OFFER,
+                "aggregate_type": "offer",
+                "aggregate_id": offer_id,
+                "event_type": "operations.offer.delivery_requested",
+                "payload": {
+                    "offer_id": offer_id,
+                    "campaign_id": campaign["id"],
+                    "shift_id": shift_id,
+                    "performer_id": str(performer["id"]),
+                    "person_id": int(performer["person_id"]),
+                    "expires_at": utc_iso(as_aware(shift["starts_at"])),
+                    "template_code": "offer.invitation.v1",
+                    "shift": shift_summary,
+                },
+                "person_id": int(performer["person_id"]),
+                "occurred_at": now,
+                "aggregate_version": 1,
+            })
+        stored_offers = storage.create_campaign_tx(connection, campaign, offers, delivery_events)
     created_offers = []
     for offer, raw_token in zip(stored_offers, response_tokens):
         created_offers.append(_offer_response(offer, raw_token))
-        emit("operations.shift.offer_sent", {"shiftId": shift_id, "offerId": offer["id"], "performerId": offer["performer_id"]})
-    emit("operations.shift.offer_campaign_created", {"shiftId": shift_id, "campaignId": campaign["id"]})
     return {"campaign": _serialize_campaign(campaign), "offers": created_offers}
 
 
@@ -1595,40 +1882,27 @@ def mark_offer_viewed(token: str) -> dict:
     except KeyError:
         raise HTTPException(status_code=404, detail={"code": "offer_token_not_found"}) from None
     availability = offer_availability(offer, shift)
-    emit("operations.shift.offer_viewed", {"shiftId": offer["shift_id"], "offerId": offer["id"], **availability}, correlation_id)
     return {"status": "logged", "offerStatus": offer["status"], "shiftStatus": shift["status"], **availability}
 
 
 @app.post("/public/shift-offers/{token}/accept")
 def accept_offer(token: str) -> dict:
-    offer, shift, _ = get_offer_context_or_404(token)
-    assignment = {
-        "id": str(uuid4()), "shift_id": shift["id"], "performer_id": offer["performer_id"],
-        "offer_id": offer["id"], "status": "assigned", "assigned_at": utcnow(), "removed_at": None, "reason": None,
-    }
-    history = make_accept_history(shift["id"])
-    result = storage.accept_offer(token_hash(token), assignment, history)
-    if result["conflict"]:
-        reason = result.get("reason")
-        if result["shift"].get("assigned_performer_id"):
-            raise HTTPException(status_code=409, detail={"code": "offer_lost", "message": "Shift already assigned"})
-        if reason == "performer_not_ready":
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "performer_not_ready", "message": "Performer is not ready for offers"},
-            )
-        raise HTTPException(status_code=409, detail={"code": reason or "offer_unavailable"})
-
+    get_offer_context_or_404(token)
+    try:
+        result = storage.assign_shift(
+            None,
+            source="offer",
+            token_hash=token_hash(token),
+            request_context={"reason": "first accepted wins"},
+        )
+    except BookingError as exc:
+        raise_booking_error(exc)
     accepted_offer = result["offer"]
     assigned_shift = result["shift"]
-    for other_offer in result.get("lost_offers", []):
-        emit("operations.shift.offer_lost", {"shiftId": assigned_shift["id"], "offerId": other_offer["id"], "performerId": other_offer["performer_id"]})
     emit_shift_status_changed(
         assigned_shift["id"], result["history"]["from_status"], result["history"]["to_status"],
         result["history"]["reason"], result["history"]["correlation_id"],
     )
-    emit("operations.shift.offer_won", {"shiftId": assigned_shift["id"], "offerId": accepted_offer["id"], "performerId": accepted_offer["performer_id"]})
-    emit("operations.shift.performer_assigned", {"shiftId": assigned_shift["id"], "assignmentId": assignment["id"], "performerId": assignment["performer_id"]})
     return {
         "offer": {"id": accepted_offer["id"], "status": accepted_offer["status"]},
         "assignment": _assignment_response(result["assignment"]),
@@ -1642,9 +1916,255 @@ def decline_offer(token: str) -> dict:
         offer, shift, changed = storage.decline_offer(token_hash(token))
     except KeyError:
         raise HTTPException(status_code=404, detail={"code": "offer_token_not_found"}) from None
-    if changed:
-        emit("operations.shift.offer_declined", {"shiftId": offer["shift_id"], "offerId": offer["id"], "performerId": offer["performer_id"]})
+    del changed
     return {"offer": _public_offer_response(offer), "shift": shift}
+
+
+@app.post("/shifts/{shift_id}/bookings", status_code=status.HTTP_201_CREATED)
+def create_booking(
+    shift_id: str,
+    payload: BookingCreate | None = Body(default=None),
+    response: Response = None,  # type: ignore[assignment]
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_account_not_linked", "Performer account is not linked to person_id")
+    booking_payload = payload or BookingCreate()
+    try:
+        key = validate_idempotency_key(idempotency_key)
+        scope = "booking.create"
+        request_hash = idempotency_request_hash({
+            "scope": scope,
+            "person_id": person_id,
+            "shift_id": shift_id,
+            "body": booking_payload.model_dump(),
+        })
+        try:
+            existing = storage.check_idempotency_existing(scope, key, request_hash, wait_seconds=2.0)
+        except BookingError as exc:
+            raise_booking_error(exc)
+        if existing is not None:
+            booking_id = (existing["body"] or {}).get("booking_id")
+            if response is not None:
+                response.status_code = existing["status_code"]
+                if booking_id:
+                    response.headers["Location"] = f"/v1/bookings/{booking_id}"
+            metrics.record_booking("replay")
+            return existing["body"]
+
+        try:
+            storage._check_performer_service(person_id)
+        except BookingError:
+            raise
+        if storage.get_performer_by_person_id(person_id) is None:
+            raise BookingError(409, "performer_profile_sync_pending", "Performer profile projection is not ready")
+
+        signal_holder: dict[str, Any] = {}
+
+        def operation(connection):
+            now = utcnow()
+            performer_row = connection.execute(
+                "SELECT * FROM performers WHERE person_id = %s AND merged_into_performer_id IS NULL",
+                (person_id,),
+            ).fetchone()
+            if performer_row is None:
+                raise BookingError(409, "performer_profile_sync_pending", "Performer profile projection is not ready")
+            performer = dict(performer_row)
+            result = storage._assign_shift_tx(
+                connection,
+                shift_id=shift_id,
+                performer=performer,
+                person_id=int(person_id),
+                source="catalog",
+                offer_id=None,
+                token_hash=None,
+                request_context={"reason": "performer_booking"},
+                now=now,
+            )
+            signal_holder["history"] = result["history"]
+            body = _build_booking_response(connection, result, performer, now)
+            return 201, body
+
+        try:
+            idem_result = storage.run_idempotent_tx(scope, key, request_hash, operation)
+        except BookingError as exc:
+            metrics.record_booking(exc.code)
+            raise_booking_error(exc)
+        body = idem_result["body"]
+        if response is not None:
+            response.status_code = idem_result["status_code"]
+            response.headers["Location"] = f"/v1/bookings/{body['booking_id']}"
+        if not idem_result["replay"] and signal_holder.get("history"):
+            history = signal_holder["history"]
+            emit_shift_status_changed(
+                shift_id, history["from_status"], history["to_status"], history["reason"], history["correlation_id"]
+            )
+        metrics.record_booking("created" if not idem_result["replay"] else "replay")
+        return body
+    except HTTPException:
+        raise
+    except BookingError as exc:
+        metrics.record_booking(exc.code)
+        raise_booking_error(exc)
+
+
+@app.post("/bookings/{booking_id}/cancel")
+def cancel_booking(
+    booking_id: str,
+    payload: BookingCancelRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_account_not_linked", "Performer account is not linked to person_id")
+    try:
+        key = validate_idempotency_key(idempotency_key)
+        scope = "booking.cancel"
+        request_hash = idempotency_request_hash({
+            "scope": scope,
+            "person_id": person_id,
+            "booking_id": booking_id,
+            "body": payload.model_dump(),
+        })
+        try:
+            existing = storage.check_idempotency_existing(scope, key, request_hash, wait_seconds=2.0)
+        except BookingError as exc:
+            raise_booking_error(exc)
+        if existing is not None:
+            metrics.record_booking_cancel(bool((existing["body"] or {}).get("rating_impact", {}).get("late_cancellation")))
+            return existing["body"]
+
+        signal_holder: dict[str, Any] = {}
+
+        def operation(connection):
+            now = utcnow()
+            performer_row = connection.execute(
+                "SELECT * FROM performers WHERE person_id = %s AND merged_into_performer_id IS NULL",
+                (person_id,),
+            ).fetchone()
+            if performer_row is None:
+                raise BookingError(404, "booking_not_found", "Booking not found")
+            result = storage.cancel_booking_tx(
+                connection,
+                assignment_id=booking_id,
+                performer_id=str(performer_row["id"]),
+                reason_code=payload.reason_code,
+                comment=payload.comment,
+                now=now,
+            )
+            signal_holder["history"] = result["history"]
+            body = {
+                "booking_id": str(result["assignment"]["id"]),
+                "status": "cancelled",
+                "cancelled_at": utc_iso(as_aware(result["cancelled_at"])),
+                "reason_code": result["reason_code"],
+                "cancelled_by": result["cancelled_by"],
+                "shift": {
+                    "shift_id": str(result["shift"]["id"]),
+                    "status": result["shift"]["status"],
+                },
+                "rating_impact": result["rating_impact"],
+            }
+            return 200, body
+
+        try:
+            idem_result = storage.run_idempotent_tx(scope, key, request_hash, operation)
+        except BookingError as exc:
+            raise_booking_error(exc)
+        if not idem_result["replay"] and signal_holder.get("history"):
+            history = signal_holder["history"]
+            emit_shift_status_changed(
+                str(history["shift_id"]),
+                history["from_status"],
+                history["to_status"],
+                history["reason"],
+                history["correlation_id"],
+            )
+        return idem_result["body"]
+    except HTTPException:
+        raise
+    except BookingError as exc:
+        raise_booking_error(exc)
+
+
+@app.post("/shifts/{shift_id}/absence-decisions")
+def absence_decision(
+    shift_id: str,
+    payload: AbsenceDecisionRequest,
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_operator(principal)
+    roles = set(principal.get("roles") or [])
+    if not roles.intersection({"administrator", "manager"}):
+        raise api_error(403, "operator_role_required", "Only administrator or manager can decide absence")
+    try:
+        with storage.connection() as connection:
+            result = storage.absence_decision_tx(
+                connection,
+                shift_id=shift_id,
+                decision=payload.decision,
+                comment=payload.comment,
+                decided_by_user_id=principal.get("user_id"),
+                now=utcnow(),
+            )
+    except BookingError as exc:
+        raise_booking_error(exc)
+    return {
+        "decision": result["decision"],
+        "verification_required": bool(result["verification_required"]),
+    }
+
+
+@app.post("/shifts/{shift_id}/outcome-corrections")
+def outcome_correction(
+    shift_id: str,
+    payload: OutcomeCorrectionRequest,
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_operator(principal)
+    roles = set(principal.get("roles") or [])
+    if "administrator" not in roles:
+        raise api_error(403, "administrator_role_required", "Only administrator can correct shift outcome")
+    try:
+        with storage.connection() as connection:
+            result = storage.outcome_correction_tx(
+                connection,
+                shift_id=shift_id,
+                close_reason=payload.close_reason,
+                failure_reason=payload.failure_reason,
+                reason=payload.reason,
+                corrected_by_user_id=principal.get("user_id"),
+                now=utcnow(),
+            )
+    except BookingError as exc:
+        raise_booking_error(exc)
+    return {
+        "shift_id": shift_id,
+        "revision": result["revision"],
+        "outcome_revision": result["revision"],
+        "rating_effect": result["rating_effect"],
+        "previous_rating_effect": result["previous_rating_effect"],
+        "verification_required": result["verification_required"],
+        "shift": _serialize_shift_author(result["shift"]),
+    }
+
+
+@app.get("/internal/offers/{offer_id}/delivery-link")
+def offer_delivery_link(
+    offer_id: str,
+    _principal: dict = Depends(require_oms4_delivery_token),
+) -> dict:
+    try:
+        result = storage.get_delivery_link(offer_id, utcnow())
+    except BookingError as exc:
+        raise_booking_error(exc)
+    logger.info("Offer delivery link issued", extra={"offer_id": offer_id})
+    return result
 
 
 @app.post("/timesheets")

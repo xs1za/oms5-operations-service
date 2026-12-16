@@ -488,3 +488,23 @@ kubectl -n oms port-forward svc/oms5 8005:80
 ```text
 http://localhost:8005/docs
 ```
+
+## Бронирование, отмена, неявка и события офферов
+
+Миграция `app/migrations/004_booking_offers_and_outbox.sql` добавляет снимок оплаты и времени в назначения, exclusion constraint по пересечениям, мьютексы `performer_booking_locks`, идемпотентность запросов, решения по неявке, исправления исхода, `performer_payables`, версии агрегатов и расширенные поля outbox.
+
+Публичные и операторские маршруты:
+
+- `POST /shifts/{shift_id}/bookings` - бронирование из каталога с обязательным `Idempotency-Key`;
+- `POST /bookings/{booking_id}/cancel` - отмена брони исполнителем с оценкой своевременности;
+- `POST /shifts/{shift_id}/absence-decisions` - подтверждение или отклонение неявки менеджером или администратором;
+- `POST /shifts/{shift_id}/outcome-corrections` - исправление исхода закрытой смены администратором;
+- `GET /internal/offers/{offer_id}/delivery-link` - выдача capability URL для OMS4 по service JWT со scope `offers:delivery`.
+
+Каталог и приём оффера используют единую транзакционную функцию `assign_shift`: перед транзакцией проверяется `booking-state` OMS2 с кэшем 5 секунд, внутри транзакции выполняются блокировки в порядке `shifts -> performer_booking_locks -> shift_assignments -> shift_offers`, проверяются допуск и пересечения, закрывается кампания и проигравшие офферы получают `lost`.
+
+Закрытие отчётного периода без клиентского табеля выполняется планировщиком `python -m app.absence_close` (CronJob `k8s/cronjob-absence-close.yaml`, ежедневно в 00:15 UTC). Смена закрывается с `failure_reason=client_timesheet_missing`, назначение остаётся `completed`, создаётся `performer_payables` со статусом `owed`, а в OMS2 уходит завершённая смена без штрафа.
+
+События `operations.offer.*` и `operations.shift.*` пишутся в `operations_outbox` в той же транзакции, что и изменение состояния. Публикация идёт с учётом `aggregate_version` и порядка версий в пределах агрегата, лидером через advisory lock и с ограничением попыток `OUTBOX_MAX_ATTEMPTS`; после исчерпания попыток строка помечается `dead=true`. Топики: `operations.offer.v1` (ключ `offer_id`), `operations.shift.v1` (ключ `shift_id`), `operations.performer.v1` (ключ `person_id`, сохранённые funnel-факты OMS2).
+
+Дополнительные настройки: `OUTBOX_BATCH_SIZE=100`, `OUTBOX_MAX_ATTEMPTS=10`, `OUTBOX_POLL_INTERVAL=1.0`, `OMS2_INTERNAL_BASE_URL`, `OMS1_AUTH_BASE_URL`, `OFFER_URL_ENCRYPTION_KEY` (Secret, AES-GCM), `OFFER_URL_RETENTION_DAYS=7`. Приложение и планировщик завершают текущую пачку по SIGTERM, закрывают producer/consumer и не начинают новую работу; в Kubernetes заданы `terminationGracePeriodSeconds` и `preStop`.

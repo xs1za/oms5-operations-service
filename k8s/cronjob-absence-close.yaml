@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: oms5-absence-close
+  namespace: oms
+spec:
+  schedule: "15 0 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: oms5-absence-close
+        spec:
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 45
+          initContainers:
+            - name: wait-postgres
+              image: oms5:latest
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c"]
+              args:
+                - |
+                  python - <<'PY'
+                  import socket
+                  import time
+
+                  for attempt in range(60):
+                      try:
+                          with socket.create_connection(("oms5-postgres", 5432), timeout=2):
+                              raise SystemExit(0)
+                      except OSError:
+                          time.sleep(2)
+                  raise SystemExit(1)
+                  PY
+          containers:
+            - name: absence-close
+              image: oms5:latest
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "app.absence_close"]
+              lifecycle:
+                preStop:
+                  exec:
+                    command: ["sh", "-c", "sleep 2"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+              envFrom:
+                - configMapRef:
+                    name: oms5-config
+                - secretRef:
+                    name: oms5-secret
+                    optional: false

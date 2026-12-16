@@ -75,8 +75,8 @@ paths:
       operationId: oms5GetPerformerByPerson
       summary: OMS5 get performer projection by person_id
       description: 'Внутренний endpoint для OMS2, OMS3 и отчётов. Service token передаётся в заголовке X-Service-Token, как
-        в POST /internal/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профили не возвращаются:
-        поиск идёт по merged_into_performer_id IS NULL.'
+        в POST /internal/performers/sync. Возвращает полную проекцию исполнителя, включая email и телефон. Merged-профили
+        не возвращаются: поиск идёт по merged_into_performer_id IS NULL.'
       security:
       - serviceTokenAuth: []
       parameters:
@@ -153,9 +153,9 @@ paths:
     get:
       operationId: oms5GetPerformer
       summary: OMS5 get performer projection by performer_id
-      description: 'Публичное чтение операционной проекции исполнителя OMS5. Требует одновременно пользовательский Bearer
-        JWT OMS1 и service token OMS2 в заголовке X-Service-Token. Возвращает полную проекцию исполнителя, включая email и телефон.
-        Merged-профиль возвращается с заполненным merged_into_performer_id.'
+      description: Публичное чтение операционной проекции исполнителя OMS5. Требует одновременно пользовательский Bearer JWT
+        OMS1 и service token OMS2 в заголовке X-Service-Token. Возвращает полную проекцию исполнителя, включая email и телефон.
+        Merged-профиль возвращается с заполненным merged_into_performer_id.
       security:
       - bearerAuth: []
         serviceTokenAuth: []
@@ -290,9 +290,9 @@ paths:
     get:
       operationId: oms5ListAvailableShifts
       summary: OMS5 performer shift catalog
-      description: 'Публичный каталог доступных смен для исполнителя. Возвращает только опубликованные смены
-        в статусе A20_SOURCING (publish_at IS NOT NULL AND publish_at <= now), отсортированные по starts_at ASC, shift_id ASC.
-        Курсор keyset передаётся в X-Next-Cursor.'
+      description: Публичный каталог доступных смен для исполнителя. Возвращает только опубликованные смены в статусе A20_SOURCING
+        (publish_at IS NOT NULL AND publish_at <= now), отсортированные по starts_at ASC, shift_id ASC. Курсор keyset передаётся
+        в X-Next-Cursor.
       security:
       - bearerAuth: []
       x-required-roles:
@@ -389,8 +389,8 @@ paths:
     get:
       operationId: oms5GetCatalogShift
       summary: OMS5 performer shift detail
-      description: 'Деталь смены для исполнителя. Опубликованная смена A20_SOURCING доступна всем performer;
-        A30_CHOICE и последующие — только владельцу активной брони. Чужая или скрытая смена возвращает 404 shift_not_found.'
+      description: Деталь смены для исполнителя. Опубликованная смена A20_SOURCING доступна всем performer; A30_CHOICE и последующие
+        — только владельцу активной брони. Чужая или скрытая смена возвращает 404 shift_not_found.
       security:
       - bearerAuth: []
       x-required-roles:
@@ -434,8 +434,8 @@ paths:
     patch:
       operationId: oms5UpdateShift
       summary: OMS5 update shift pay and publish fields
-      description: 'Редактирование publish_at, pay_*, rate_line_id, description, on_site_contact, требований и времени
-        смены в A00_DRAFT–A20_SOURCING. После A30_CHOICE возвращает 409 shift_immutable.'
+      description: Редактирование publish_at, pay_*, rate_line_id, description, on_site_contact, требований и времени смены
+        в A00_DRAFT–A20_SOURCING. После A30_CHOICE возвращает 409 shift_immutable.
       security:
       - bearerAuth: []
       x-required-roles:
@@ -1094,6 +1094,284 @@ paths:
       x-oms-api-family: operations
       x-oms-plane: ops
       x-auth-mode: operator_jwt
+  /v1/shifts/{shiftId}/bookings:
+    post:
+      operationId: oms5CreateShiftBooking
+      summary: OMS5 book a shift from catalog
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookingCreate'
+      responses:
+        '201':
+          description: Booking created
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: shift_not_bookable, shift_already_booked, booking_already_exists, booking_overlap, performer_profile_sync_pending,
+            idempotency_key_reuse, idempotency_in_progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: shift_started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          description: performer_service_unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+      x-required-roles:
+      - performer
+  /v1/bookings/{bookingId}/cancel:
+    post:
+      operationId: oms5CancelBooking
+      summary: OMS5 cancel performer booking
+      parameters:
+      - name: bookingId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BookingCancelRequest'
+      responses:
+        '200':
+          description: Booking cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingCancelResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: booking_not_cancellable, shift_closed, idempotency_key_reuse, idempotency_in_progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: shift_started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+      x-required-roles:
+      - performer
+  /v1/shifts/{shiftId}/absence-decisions:
+    post:
+      operationId: oms5DecideShiftAbsence
+      summary: OMS5 confirm or reject performer absence
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AbsenceDecisionRequest'
+      responses:
+        '200':
+          description: Decision saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AbsenceDecisionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: shift_not_closed, shift_archived, absence_decision_not_required, absence_decision_conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+      x-required-roles:
+      - manager
+      - administrator
+  /v1/shifts/{shiftId}/outcome-corrections:
+    post:
+      operationId: oms5CorrectShiftOutcome
+      summary: OMS5 correct closed shift outcome
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OutcomeCorrectionRequest'
+      responses:
+        '200':
+          description: Outcome corrected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutcomeCorrectionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: shift_not_closed or shift_archived
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
+      x-required-roles:
+      - administrator
+  /internal/offers/{offerId}/delivery-link:
+    get:
+      operationId: oms5GetOfferDeliveryLink
+      summary: OMS5 get active offer capability URL for OMS4
+      parameters:
+      - name: offerId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Capability URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryLinkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: offer_not_active
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: internal
+      x-auth-mode: service_jwt
+      x-required-service-scopes:
+      - offers:delivery
 components:
   schemas:
     ClientCreate:
@@ -2417,6 +2695,207 @@ components:
       - none
       - non_food
       - food
+    BookingCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        comment:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+    BookingPay:
+      type: object
+      properties:
+        rate:
+          type: string
+        currency:
+          type: string
+        unit:
+          type: string
+        total:
+          type: string
+    BookingCancellation:
+      type: object
+      properties:
+        allowed_until:
+          type: string
+          format: date-time
+        deadline_hours:
+          type: integer
+    BookingResponse:
+      type: object
+      required:
+      - booking_id
+      - shift_id
+      - status
+      - source
+      - booked_at
+      - engagement_type
+      - shift
+      - pay
+      - cancellation
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+        shift_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        source:
+          type: string
+          enum:
+          - catalog
+          - offer
+        booked_at:
+          type: string
+          format: date-time
+        engagement_type:
+          type:
+          - string
+          - 'null'
+        shift:
+          $ref: '#/components/schemas/CatalogShift'
+        pay:
+          $ref: '#/components/schemas/BookingPay'
+        cancellation:
+          $ref: '#/components/schemas/BookingCancellation'
+    BookingCancelRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - reason_code
+      properties:
+        reason_code:
+          type: string
+          enum:
+          - schedule_conflict
+          - illness
+          - transport
+          - family_reasons
+          - other
+        comment:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+    BookingRatingImpact:
+      type: object
+      properties:
+        late_cancellation:
+          type: boolean
+        delta:
+          type: number
+        status:
+          type: string
+          enum:
+          - none
+          - pending
+    BookingCancelResponse:
+      type: object
+      required:
+      - booking_id
+      - status
+      - cancelled_at
+      - reason_code
+      - cancelled_by
+      - shift
+      - rating_impact
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        cancelled_at:
+          type: string
+          format: date-time
+        reason_code:
+          type: string
+        cancelled_by:
+          type: string
+        shift:
+          type: object
+          properties:
+            shift_id:
+              type: string
+            status:
+              type: string
+        rating_impact:
+          $ref: '#/components/schemas/BookingRatingImpact'
+    AbsenceDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - decision
+      properties:
+        decision:
+          type: string
+          enum:
+          - confirmed
+          - rejected
+        comment:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+    AbsenceDecisionResponse:
+      type: object
+      required:
+      - decision
+      - verification_required
+      properties:
+        decision:
+          type: string
+        verification_required:
+          type: boolean
+    OutcomeCorrectionRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - close_reason
+      - reason
+      properties:
+        close_reason:
+          type: string
+        failure_reason:
+          type:
+          - string
+          - 'null'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    OutcomeCorrectionResponse:
+      type: object
+      properties:
+        shift_id:
+          type: string
+        revision:
+          type: integer
+        outcome_revision:
+          type: integer
+        rating_effect:
+          type: string
+        previous_rating_effect:
+          type: string
+        verification_required:
+          type: boolean
+        shift:
+          $ref: '#/components/schemas/Shift'
+    DeliveryLinkResponse:
+      type: object
+      required:
+      - offer_url
+      - expires_at
+      properties:
+        offer_url:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
   responses:
     BadRequest:
       description: Bad request

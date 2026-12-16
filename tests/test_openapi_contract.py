@@ -27,6 +27,7 @@ class OperationsOpenApiContractTest(unittest.TestCase):
         expected = {
             "/internal/performers/sync",
             "/internal/performers/by-person/{personId}",
+            "/internal/offers/{offerId}/delivery-link",
             "/v1/performers/{performerId}",
             "/v1/shifts",
             "/v1/shifts/available",
@@ -34,6 +35,10 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             "/v1/shifts/{shiftId}/transition",
             "/v1/shifts/{shiftId}/history",
             "/v1/shifts/{shiftId}/offer-campaigns",
+            "/v1/shifts/{shiftId}/bookings",
+            "/v1/bookings/{bookingId}/cancel",
+            "/v1/shifts/{shiftId}/absence-decisions",
+            "/v1/shifts/{shiftId}/outcome-corrections",
             "/v1/shift-offers/{token}",
             "/v1/shift-offers/{token}/viewed",
             "/v1/shift-offers/{token}/accept",

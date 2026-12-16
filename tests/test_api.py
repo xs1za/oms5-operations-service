@@ -21,6 +21,11 @@ class OperationalApiTest(unittest.TestCase):
         settings.database_url = DATABASE_URL
         settings.oms2_service_secret = "service-secret"
         storage.migrate()
+        from app import booking_state
+
+        booking_state.get_booking_state = lambda pid: {
+            "person_id": str(pid), "booking_blocked": False, "rating": 4.0, "block_reason": None,
+        }
         cls.api = api
         cls.storage = storage
         api.emit = lambda *args, **kwargs: None
@@ -463,16 +468,8 @@ class OperationalApiTest(unittest.TestCase):
         shift = self.make_shift()
         campaign = self.campaign(shift["id"], [self.performer_id])
         offer = campaign["offers"][0]
-        events = []
-        original_emit = self.api.emit
-        self.api.emit = lambda event_type, payload, correlation_id=None, **kwargs: events.append(
-            {"type": event_type, "payload": payload, "correlation_id": correlation_id}
-        )
-        try:
-            first = self.api.mark_offer_viewed(offer["token"])
-            second = self.api.mark_offer_viewed(offer["token"])
-        finally:
-            self.api.emit = original_emit
+        first = self.api.mark_offer_viewed(offer["token"])
+        second = self.api.mark_offer_viewed(offer["token"])
 
         self.assertEqual(first["status"], "logged")
         self.assertEqual(first["offerStatus"], "viewed")
@@ -481,12 +478,21 @@ class OperationalApiTest(unittest.TestCase):
             rows = connection.execute(
                 "SELECT correlation_id FROM shift_offer_views WHERE offer_id = %s", (offer["id"],)
             ).fetchall()
+            events = connection.execute(
+                """
+                SELECT topic, event_type, aggregate_version
+                FROM operations_outbox
+                WHERE topic = 'operations.offer.v1' AND event_type = 'operations.offer.viewed'
+                  AND aggregate_id = %s
+                """,
+                (offer["id"],),
+            ).fetchall()
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(len(row["correlation_id"]) <= 36 for row in rows))
-        self.assertEqual([event["type"] for event in events], ["operations.shift.offer_viewed"] * 2)
-        self.assertEqual({event["correlation_id"] for event in events}, {row["correlation_id"] for row in rows})
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["aggregate_version"], 2)
 
-    def test_accept_stores_engagement_snapshot_and_single_outbox_fact(self):
+    def test_accept_stores_engagement_snapshot_and_outbox_events(self):
         shift = self.make_shift()
         campaign = self.campaign(shift["id"], [self.performer_id])
         token = campaign["offers"][0]["token"]
@@ -508,21 +514,27 @@ class OperationalApiTest(unittest.TestCase):
             ).fetchone()
             facts = connection.execute(
                 """
-                SELECT event_type, person_id, assignment_id, payload, published_at
-                FROM operations_outbox WHERE assignment_id = %s
+                SELECT topic, event_type, person_id, assignment_id, payload, published_at
+                FROM operations_outbox
+                WHERE assignment_id = %s
+                ORDER BY topic
                 """,
                 (result["assignment"]["id"],),
             ).fetchall()
         self.assertEqual(assignment["engagement_type"], "self_employed")
         self.assertIsNone(assignment["completed_at"])
-        self.assertEqual(len(facts), 1)
-        self.assertEqual(facts[0]["event_type"], "operations.shift.assigned")
-        self.assertEqual(facts[0]["person_id"], self.person_id)
-        self.assertIsNone(facts[0]["published_at"])
-        envelope = facts[0]["payload"]
+        funnel = [row for row in facts if row["topic"] == "operations.performer.v1"]
+        shift_events = [row for row in facts if row["topic"] == "operations.shift.v1"]
+        self.assertEqual(len(funnel), 1)
+        self.assertEqual(len(shift_events), 1)
+        self.assertEqual(funnel[0]["event_type"], "operations.shift.assigned")
+        self.assertEqual(funnel[0]["person_id"], self.person_id)
+        self.assertIsNone(funnel[0]["published_at"])
+        envelope = funnel[0]["payload"]
         self.assertEqual(envelope["aggregate_id"], str(self.person_id))
         self.assertEqual(envelope["payload"]["assignment_id"], result["assignment"]["id"])
         self.assertEqual(envelope["payload"]["engagement_type"], "self_employed")
+        self.assertEqual(shift_events[0]["event_type"], "operations.shift.assigned")
 
         self.update_performer(self.performer_id, engagement_type="gph")
         with self.storage.connection() as connection:
@@ -539,14 +551,15 @@ class OperationalApiTest(unittest.TestCase):
         self.update_performer(self.performer_id, engagement_type=None)
         with self.assertRaises(HTTPException) as context:
             self.api.accept_offer(token)
-        self.assertEqual(context.exception.status_code, 409)
+        self.assertEqual(context.exception.status_code, 403)
         self.assertEqual(context.exception.detail["code"], "performer_not_ready")
         with self.storage.connection() as connection:
             assignments = connection.execute(
                 "SELECT count(*) AS count FROM shift_assignments WHERE shift_id = %s", (shift["id"],)
             ).fetchone()["count"]
             facts = connection.execute(
-                "SELECT count(*) AS count FROM operations_outbox WHERE person_id = %s", (self.person_id,)
+                "SELECT count(*) AS count FROM operations_outbox WHERE person_id = %s AND event_type = 'operations.shift.assigned'",
+                (self.person_id,),
             ).fetchone()["count"]
         self.assertEqual(assignments, 0)
         self.assertEqual(facts, 0)

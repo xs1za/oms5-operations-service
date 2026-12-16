@@ -19,6 +19,11 @@ class CatalogApiTest(unittest.TestCase):
 
         settings.database_url = DATABASE_URL
         storage.migrate()
+        from app import booking_state
+
+        booking_state.get_booking_state = lambda pid: {
+            "person_id": str(pid), "booking_blocked": False, "rating": 4.0, "block_reason": None,
+        }
         cls.api = api
         cls.storage = storage
         api.emit = lambda *args, **kwargs: None
