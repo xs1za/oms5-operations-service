@@ -286,6 +286,212 @@ paths:
       x-oms-api-family: scheduling
       x-oms-plane: public
       x-auth-mode: operator_jwt
+  /v1/shifts/available:
+    get:
+      operationId: oms5ListAvailableShifts
+      summary: OMS5 performer shift catalog
+      description: 'Публичный каталог доступных смен для исполнителя. Возвращает только опубликованные смены
+        в статусе A20_SOURCING (publish_at IS NOT NULL AND publish_at <= now), отсортированные по starts_at ASC, shift_id ASC.
+        Курсор keyset передаётся в X-Next-Cursor.'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - performer
+      parameters:
+      - name: starts_at_from
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: starts_at_to
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: city
+        in: query
+        schema:
+          type: string
+          maxLength: 100
+      - name: country_code
+        in: query
+        schema:
+          type: string
+          pattern: ^[A-Za-z]{2}$
+      - name: client_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+      - name: engagement_type
+        in: query
+        schema:
+          $ref: '#/components/schemas/EngagementType'
+      - name: medical_book_status
+        in: query
+        schema:
+          $ref: '#/components/schemas/MedicalBookStatus'
+      - name: min_rate
+        in: query
+        schema:
+          type: number
+      - name: eligible_only
+        in: query
+        schema:
+          type: boolean
+          default: true
+      - name: cursor
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 20
+      responses:
+        '200':
+          description: Страница каталога смен
+          headers:
+            X-Next-Cursor:
+              description: Opaque keyset-курсор следующей страницы
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogShiftList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: performer_role_required или performer_account_not_linked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: invalid_period, invalid_cursor или validation_error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+  /v1/shifts/{shiftId}:
+    get:
+      operationId: oms5GetCatalogShift
+      summary: OMS5 performer shift detail
+      description: 'Деталь смены для исполнителя. Опубликованная смена A20_SOURCING доступна всем performer;
+        A30_CHOICE и последующие — только владельцу активной брони. Чужая или скрытая смена возвращает 404 shift_not_found.'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - performer
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Деталь смены каталога
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogShiftDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: performer_role_required или performer_account_not_linked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: shift_not_found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+    patch:
+      operationId: oms5UpdateShift
+      summary: OMS5 update shift pay and publish fields
+      description: 'Редактирование publish_at, pay_*, rate_line_id, description, on_site_contact, требований и времени
+        смены в A00_DRAFT–A20_SOURCING. После A30_CHOICE возвращает 409 shift_immutable.'
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      parameters:
+      - name: shiftId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShiftUpdate'
+      responses:
+        '200':
+          description: Смена обновлена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shift'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: shift_not_found или rate_line_not_found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: shift_immutable или rate_card_archived
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: validation_error, invalid_rate, unsupported_currency, rate_source_conflict или pay_rate_required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: operator_jwt
   /v1/shifts/{shiftId}/transition:
     post:
       operationId: oms5TransitionShift
@@ -700,6 +906,194 @@ paths:
       x-oms-api-family: operations
       x-oms-plane: ops
       x-auth-mode: operator_jwt
+  /v1/operations/rate-cards:
+    post:
+      operationId: oms5CreateRateCard
+      summary: OMS5 create client rate card draft
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RateCardCreate'
+      responses:
+        '201':
+          description: Rate card draft created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateCard'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: ops
+      x-auth-mode: operator_jwt
+  /v1/operations/rate-cards/{cardId}:
+    patch:
+      operationId: oms5UpdateRateCard
+      summary: OMS5 update or activate client rate card
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      parameters:
+      - name: cardId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RateCardUpdate'
+      responses:
+        '200':
+          description: Rate card updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateCard'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: active_rate_card_exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: ops
+      x-auth-mode: operator_jwt
+  /v1/operations/rate-cards/{cardId}/lines:
+    put:
+      operationId: oms5UpsertRateCardLine
+      summary: OMS5 upsert client rate card line
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      parameters:
+      - name: cardId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RateLineUpsert'
+      responses:
+        '200':
+          description: Rate line saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateLine'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: rate_card_archived
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: invalid_rate или validation_error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: ops
+      x-auth-mode: operator_jwt
+  /v1/operations/settings:
+    patch:
+      operationId: oms5UpdateOperationsSettings
+      summary: OMS5 update global operations settings
+      security:
+      - bearerAuth: []
+      x-required-roles:
+      - manager
+      - supervisor
+      - administrator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpsSettingsUpdate'
+      responses:
+        '200':
+          description: Настройки обновлены
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsSettings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: invalid_setting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      tags:
+      - operations
+      x-oms-owner: OMS5
+      x-oms-api-family: operations
+      x-oms-plane: ops
+      x-auth-mode: operator_jwt
 components:
   schemas:
     ClientCreate:
@@ -733,6 +1127,11 @@ components:
           - string
           - 'null'
           maxLength: 500
+        city:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
         country_code:
           type:
           - string
@@ -798,6 +1197,97 @@ components:
           minimum: 1
           maximum: 1
           default: 1
+        publish_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        required_engagement_type:
+          oneOf:
+          - $ref: '#/components/schemas/EngagementType'
+          - type: 'null'
+        required_medical_book_status:
+          oneOf:
+          - $ref: '#/components/schemas/MedicalBookStatus'
+          - type: 'null'
+        pay_rate:
+          oneOf:
+          - type: number
+          - type: string
+          - type: 'null'
+        pay_currency:
+          type:
+          - string
+          - 'null'
+          pattern: ^RUB$
+          default: RUB
+        pay_unit:
+          oneOf:
+          - $ref: '#/components/schemas/PayUnit'
+          - type: 'null'
+        rate_line_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        description:
+          type:
+          - string
+          - 'null'
+        on_site_contact:
+          type:
+          - string
+          - 'null'
+    ShiftUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        publish_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        required_engagement_type:
+          oneOf:
+          - $ref: '#/components/schemas/EngagementType'
+          - type: 'null'
+        required_medical_book_status:
+          oneOf:
+          - $ref: '#/components/schemas/MedicalBookStatus'
+          - type: 'null'
+        pay_rate:
+          oneOf:
+          - type: number
+          - type: string
+          - type: 'null'
+        pay_currency:
+          type:
+          - string
+          - 'null'
+          pattern: ^RUB$
+        pay_unit:
+          oneOf:
+          - $ref: '#/components/schemas/PayUnit'
+          - type: 'null'
+        rate_line_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        description:
+          type:
+          - string
+          - 'null'
+        on_site_contact:
+          type:
+          - string
+          - 'null'
     Shift:
       allOf:
       - $ref: '#/components/schemas/ShiftCreate'
@@ -942,6 +1432,23 @@ components:
           - string
           - 'null'
           format: date-time
+        rating:
+          type:
+          - number
+          - 'null'
+          minimum: 0
+          maximum: 5
+        booking_blocked:
+          type: boolean
+        block_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 64
+        documents_status:
+          oneOf:
+          - $ref: '#/components/schemas/DocumentsStatus'
+          - type: 'null'
     Performer:
       type: object
       required:
@@ -1050,6 +1557,21 @@ components:
           - string
           - 'null'
           format: date-time
+        rating:
+          type: number
+          minimum: 0
+          maximum: 5
+        booking_blocked:
+          type: boolean
+        block_reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 64
+        documents_status:
+          oneOf:
+          - $ref: '#/components/schemas/DocumentsStatus'
+          - type: 'null'
     ShiftTransition:
       type: object
       required:
@@ -1083,6 +1605,11 @@ components:
           - timesheet_invalid
           - manual_admin_decision
           - null
+        publish_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
     ShiftStatusHistory:
       type: object
       required:
@@ -1437,6 +1964,417 @@ components:
         timesheets:
           type: integer
           minimum: 0
+    RateCardCreate:
+      type: object
+      required:
+      - client_id
+      - name
+      - valid_from
+      additionalProperties: false
+      properties:
+        client_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        valid_from:
+          type: string
+          format: date
+        valid_to:
+          type:
+          - string
+          - 'null'
+          format: date
+    RateCardUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        valid_from:
+          type: string
+          format: date
+        valid_to:
+          type:
+          - string
+          - 'null'
+          format: date
+        status:
+          type: string
+          enum:
+          - active
+          - archived
+    RateCard:
+      type: object
+      required:
+      - id
+      - client_id
+      - name
+      - currency
+      - status
+      - valid_from
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        client_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        currency:
+          type: string
+          enum:
+          - RUB
+        status:
+          type: string
+          enum:
+          - draft
+          - active
+          - archived
+        valid_from:
+          type: string
+          format: date
+        valid_to:
+          type:
+          - string
+          - 'null'
+          format: date
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    RateLineUpsert:
+      type: object
+      required:
+      - engagement_type
+      - pay_rate
+      additionalProperties: false
+      properties:
+        engagement_type:
+          $ref: '#/components/schemas/EngagementType'
+        pay_unit:
+          $ref: '#/components/schemas/PayUnit'
+        pay_rate:
+          oneOf:
+          - type: number
+          - type: string
+    RateLine:
+      type: object
+      required:
+      - id
+      - card_id
+      - engagement_type
+      - pay_unit
+      - pay_rate
+      properties:
+        id:
+          type: string
+          format: uuid
+        card_id:
+          type: string
+          format: uuid
+        engagement_type:
+          $ref: '#/components/schemas/EngagementType'
+        pay_unit:
+          $ref: '#/components/schemas/PayUnit'
+        pay_rate:
+          type: string
+    OpsSettingsUpdate:
+      type: object
+      required:
+      - cancellation_deadline_hours
+      additionalProperties: false
+      properties:
+        cancellation_deadline_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+    OpsSettings:
+      type: object
+      required:
+      - cancellation_deadline_hours
+      properties:
+        cancellation_deadline_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+    CatalogShiftList:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogShift'
+    CatalogShift:
+      type: object
+      required:
+      - shift_id
+      - status
+      - starts_at
+      - ends_at
+      - timezone
+      - client
+      - location
+      - requirements
+      - pay
+      - cancellation_deadline_hours
+      - available_slots
+      - publish_at
+      - booked_by_me
+      - active_offer
+      - eligibility
+      properties:
+        shift_id:
+          type: string
+        status:
+          $ref: '#/components/schemas/ShiftStatus'
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+        client:
+          $ref: '#/components/schemas/CatalogClient'
+        location:
+          $ref: '#/components/schemas/CatalogLocation'
+        requirements:
+          $ref: '#/components/schemas/CatalogRequirements'
+        pay:
+          $ref: '#/components/schemas/CatalogPay'
+        cancellation_deadline_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+        available_slots:
+          type: integer
+          minimum: 0
+          maximum: 1
+        publish_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        booked_by_me:
+          type: boolean
+        active_offer:
+          oneOf:
+          - $ref: '#/components/schemas/CatalogOffer'
+          - type: 'null'
+        eligibility:
+          $ref: '#/components/schemas/CatalogEligibility'
+    CatalogShiftDetail:
+      allOf:
+      - $ref: '#/components/schemas/CatalogShift'
+      - type: object
+        required:
+        - description
+        - on_site_contact
+        - cancellation_policy
+        - booking
+        properties:
+          description:
+            type:
+            - string
+            - 'null'
+          on_site_contact:
+            type:
+            - string
+            - 'null'
+          cancellation_policy:
+            $ref: '#/components/schemas/CancellationPolicy'
+          booking:
+            oneOf:
+            - $ref: '#/components/schemas/BookingSummary'
+            - type: 'null'
+    CatalogClient:
+      type: object
+      required:
+      - id
+      - name
+      - object_name
+      properties:
+        id:
+          type: string
+        name:
+          type:
+          - string
+          - 'null'
+        object_name:
+          type:
+          - string
+          - 'null'
+    CatalogLocation:
+      type: object
+      required:
+      - address
+      - city
+      - country_code
+      - lat
+      - lon
+      properties:
+        address:
+          type:
+          - string
+          - 'null'
+        city:
+          type:
+          - string
+          - 'null'
+        country_code:
+          type:
+          - string
+          - 'null'
+        lat:
+          type:
+          - number
+          - 'null'
+        lon:
+          type:
+          - number
+          - 'null'
+    CatalogRequirements:
+      type: object
+      required:
+      - engagement_type
+      - medical_book_status
+      properties:
+        engagement_type:
+          oneOf:
+          - $ref: '#/components/schemas/EngagementType'
+          - type: 'null'
+        medical_book_status:
+          oneOf:
+          - $ref: '#/components/schemas/MedicalBookStatus'
+          - type: 'null'
+    CatalogPay:
+      type: object
+      required:
+      - rate
+      - currency
+      - unit
+      - total
+      properties:
+        rate:
+          type:
+          - string
+          - 'null'
+        currency:
+          type: string
+        unit:
+          $ref: '#/components/schemas/PayUnit'
+        total:
+          type:
+          - string
+          - 'null'
+    CatalogOffer:
+      type: object
+      required:
+      - offer_id
+      - expires_at
+      properties:
+        offer_id:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+    CatalogEligibility:
+      type: object
+      required:
+      - can_book
+      - reasons
+      properties:
+        can_book:
+          type: boolean
+        reasons:
+          type: array
+          items:
+            type: string
+            enum:
+            - profile_incomplete
+            - documents_pending
+            - documents_rejected
+            - engagement_type_not_verified
+            - medical_book_missing
+            - account_blocked
+            - rating_blocked
+    CancellationPolicy:
+      type: object
+      required:
+      - deadline_hours
+      - allowed_until
+      properties:
+        deadline_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+        allowed_until:
+          type: string
+          format: date-time
+    BookingSummary:
+      type: object
+      required:
+      - booking_id
+      - status
+      - booked_at
+      - cancelled_at
+      - rating_delta
+      - rating_status
+      properties:
+        booking_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - booked
+          - completed
+          - cancelled
+        booked_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        cancelled_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        rating_delta:
+          type:
+          - number
+          - 'null'
+        rating_status:
+          type: string
+          enum:
+          - pending
+          - applied
+          - none
+    PayUnit:
+      type: string
+      enum:
+      - shift
+      - hour
+      description: 'Единица ставки: за смену или за час.'
+    DocumentsStatus:
+      type: string
+      enum:
+      - none
+      - pending
+      - rejected
+      - verified
     Error:
       type: object
       required:

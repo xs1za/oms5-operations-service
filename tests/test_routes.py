@@ -37,6 +37,34 @@ class RouteContractTest(unittest.TestCase):
         self.assertIn(self.api.require_service_token, dependencies)
         self.assertNotIn(self.api.require_principal, dependencies)
 
+    def test_catalog_routes_order_and_methods(self):
+        route_ids = [
+            (route.path, method)
+            for route in self.api.app.routes
+            if isinstance(route, APIRoute)
+            for method in route.methods
+        ]
+        self.assertIn(("/shifts/available", "GET"), route_ids)
+        self.assertIn(("/shifts/{shift_id}", "GET"), route_ids)
+        self.assertIn(("/shifts/{shift_id}", "PATCH"), route_ids)
+        self.assertLess(
+            route_ids.index(("/shifts/available", "GET")),
+            route_ids.index(("/shifts/{shift_id}", "GET")),
+        )
+        self.assertIn("/operations/rate-cards", self.routes)
+        self.assertIn("/operations/rate-cards/{card_id}", self.routes)
+        self.assertIn("/operations/rate-cards/{card_id}/lines", self.routes)
+        self.assertIn("/operations/settings", self.routes)
+
+    def test_catalog_routes_require_user_jwt(self):
+        for path in ("/shifts/available", "/shifts/{shift_id}"):
+            dependencies = [
+                dependency.call
+                for dependency in self.routes[path].dependant.dependencies
+            ]
+            self.assertIn(self.api.require_principal, dependencies)
+            self.assertNotIn(self.api.require_service_token, dependencies)
+
 
 if __name__ == "__main__":
     unittest.main()

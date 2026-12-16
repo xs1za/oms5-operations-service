@@ -200,12 +200,29 @@ def require_operator(principal: dict[str, Any] | None = None) -> dict[str, Any]:
 
 def principal_person_id(principal: dict[str, Any]) -> int | None:
     value = principal.get("person_id")
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def require_performer(principal: dict[str, Any] | None = None) -> dict[str, Any]:
+    if principal is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"code": "invalid_token"})
+    roles = set(principal.get("roles") or [])
+    if "performer" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "performer_role_required", "message": "A performer role is required"},
+        )
+    if principal_person_id(principal) is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "performer_account_not_linked", "message": "Performer account is not linked to person_id"},
+        )
+    return principal
 
 
 def require_service_token(x_service_token: str | None = Header(default=None, alias="X-Service-Token")) -> None:
