@@ -1,3 +1,4 @@
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -31,6 +32,19 @@ class Settings(BaseSettings):
     offer_url_encryption_key_previous: str = ""
     offer_url_retention_days: int = 7
     offer_link_base_url: str = "https://api.oms.test"
+    rating_projection_group_id: str = Field(default="oms5.rating-projection", min_length=1)
+    person_consumer_max_attempts: int = Field(default=5, ge=1)
+    offer_sweep_interval_seconds: float = Field(default=60.0, gt=0)
+    offer_sweep_batch_size: int = Field(default=100, ge=1)
+    booking_history_max_range_days: int = Field(default=366, ge=1)
+
+    @field_validator("rating_projection_group_id")
+    @classmethod
+    def validate_rating_group_id(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("RATING_PROJECTION_GROUP_ID must not be empty")
+        return normalized
 
 
 settings = Settings()

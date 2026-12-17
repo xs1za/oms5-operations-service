@@ -36,6 +36,8 @@ class OperationsOpenApiContractTest(unittest.TestCase):
             "/v1/shifts/{shiftId}/history",
             "/v1/shifts/{shiftId}/offer-campaigns",
             "/v1/shifts/{shiftId}/bookings",
+            "/v1/bookings",
+            "/v1/bookings/{bookingId}",
             "/v1/bookings/{bookingId}/cancel",
             "/v1/shifts/{shiftId}/absence-decisions",
             "/v1/shifts/{shiftId}/outcome-corrections",

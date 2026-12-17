@@ -77,6 +77,34 @@ PAYABLE_CANCELLED_TOTAL = Counter(
     "OMS5 performer payables cancelled.",
     registry=METRICS_REGISTRY,
 )
+RATING_PROJECTION_TOTAL = Counter(
+    "oms5_rating_projection_total",
+    "OMS5 rating projection processing results.",
+    ["result"],
+    registry=METRICS_REGISTRY,
+)
+PERSON_CONSUMER_FAILED_TOTAL = Counter(
+    "oms5_person_consumer_failed_total",
+    "OMS5 person consumer events fixed as failed.",
+    registry=METRICS_REGISTRY,
+)
+OFFER_SWEEP_TOTAL = Counter(
+    "oms5_offer_sweep_total",
+    "OMS5 offer sweep runs by result.",
+    ["result"],
+    registry=METRICS_REGISTRY,
+)
+OFFER_SWEEP_EXPIRED_TOTAL = Counter(
+    "oms5_offer_sweep_expired_total",
+    "OMS5 offers moved to expired by sweep.",
+    registry=METRICS_REGISTRY,
+)
+BOOKING_HISTORY_REQUESTS_TOTAL = Counter(
+    "oms5_booking_history_requests_total",
+    "OMS5 booking history requests by result.",
+    ["result"],
+    registry=METRICS_REGISTRY,
+)
 
 
 def record_catalog_request(result: str) -> None:
@@ -129,3 +157,24 @@ def record_payable_owed(reason: str) -> None:
 
 def record_payable_cancelled() -> None:
     PAYABLE_CANCELLED_TOTAL.inc()
+
+
+def record_rating_projection(result: str) -> None:
+    RATING_PROJECTION_TOTAL.labels(result=result).inc()
+
+
+def record_person_consumer_failed() -> None:
+    PERSON_CONSUMER_FAILED_TOTAL.inc()
+
+
+def record_offer_sweep(result: str) -> None:
+    OFFER_SWEEP_TOTAL.labels(result=result).inc()
+
+
+def record_offer_sweep_expired(count: int) -> None:
+    if count > 0:
+        OFFER_SWEEP_EXPIRED_TOTAL.inc(count)
+
+
+def record_booking_history_request(result: str) -> None:
+    BOOKING_HISTORY_REQUESTS_TOTAL.labels(result=result).inc()

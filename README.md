@@ -366,6 +366,8 @@ GET /shifts/{shift_id}
 app/migrations/001_create_operational_state.sql
 app/migrations/002_performer_funnel_and_outbox.sql
 app/migrations/003_pay_rate_cards_and_catalog.sql
+app/migrations/004_booking_offers_and_outbox.sql
+app/migrations/005_booking_history_and_rating_projection.sql
 ```
 
 Подключение задается переменной `DATABASE_URL`. В Kubernetes она передается через Secret. Для локального запуска:
@@ -434,6 +436,14 @@ Consumer-ы должны выполнять идемпотентность по 
 | `ENABLE_FUNNEL_OUTBOX` | `true` | Включает фоновый publisher; `0`, `false` и `no` отключают его |
 | `FUNNEL_OUTBOX_BATCH_SIZE` | `100` | Размер пакета outbox |
 | `FUNNEL_OUTBOX_POLL_INTERVAL` | `1.0` | Интервал опроса outbox в секундах |
+| `ENABLE_PERSON_CONSUMER` | `true` | Включает Kafka-консьюмер `people.performer.v1`; `0`, `false` и `no` отключают его |
+| `ENABLE_RATING_CONSUMER` | `true` | Включает Kafka-консьюмер `people.performer.rating.v1`; `0`, `false` и `no` отключают его |
+| `ENABLE_OFFER_SWEEP` | `true` | Включает фоновый sweep просроченных офферов; `0`, `false` и `no` отключают его |
+| `RATING_PROJECTION_GROUP_ID` | `oms5.rating-projection` | Kafka group консьюмера `people.performer.rating.v1` |
+| `PERSON_CONSUMER_MAX_ATTEMPTS` | `5` | Лимит попыток обработки события person до фиксации в `person_event_failed` |
+| `OFFER_SWEEP_INTERVAL_SECONDS` | `60` | Интервал фонового sweep просроченных офферов |
+| `OFFER_SWEEP_BATCH_SIZE` | `100` | Размер пачки sweep офферов |
+| `BOOKING_HISTORY_MAX_RANGE_DAYS` | `366` | Максимальный диапазон `starts_at_from`/`starts_at_to` в истории броней |
 
 ## Локальный запуск
 
@@ -508,3 +518,26 @@ http://localhost:8005/docs
 События `operations.offer.*` и `operations.shift.*` пишутся в `operations_outbox` в той же транзакции, что и изменение состояния. Публикация идёт с учётом `aggregate_version` и порядка версий в пределах агрегата, лидером через advisory lock и с ограничением попыток `OUTBOX_MAX_ATTEMPTS`; после исчерпания попыток строка помечается `dead=true`. Топики: `operations.offer.v1` (ключ `offer_id`), `operations.shift.v1` (ключ `shift_id`), `operations.performer.v1` (ключ `person_id`, сохранённые funnel-факты OMS2).
 
 Дополнительные настройки: `OUTBOX_BATCH_SIZE=100`, `OUTBOX_MAX_ATTEMPTS=10`, `OUTBOX_POLL_INTERVAL=1.0`, `OMS2_INTERNAL_BASE_URL`, `OMS1_AUTH_BASE_URL`, `OFFER_URL_ENCRYPTION_KEY` (Secret, AES-GCM), `OFFER_URL_RETENTION_DAYS=7`. Приложение и планировщик завершают текущую пачку по SIGTERM, закрывают producer/consumer и не начинают новую работу; в Kubernetes заданы `terminationGracePeriodSeconds` и `preStop`.
+
+## История броней, проекция рейтинга, sweep офферов и отчёт по payable
+
+Миграция `app/migrations/005_booking_history_and_rating_projection.sql` создаёт таблицы `booking_events` и `person_event_failed`, а также индексы для истории и отчётного join `performer_payables`.
+
+История броней доступна исполнителю по JWT:
+
+```http
+GET /v1/bookings?status=booked,completed&starts_at_from=...&starts_at_to=...&cursor=...&limit=20&order=desc
+GET /v1/bookings/{booking_id}
+```
+
+Список поддерживает повторяемый или переданный через запятую `status`, период не длиннее `BOOKING_HISTORY_MAX_RANGE_DAYS` дней, keyset-курсор по `(starts_at, assignment.id)` и возвращает `X-Next-Cursor` при наличии следующей страницы. Элемент содержит снапшот оплаты назначения, клиента, локацию, табель, `rating_status`, `rating_delta` и статус брони. Деталь возвращает также `shift` с `description`/`on_site_contact` и timeline `events[]` (`booked`, `started`, `completed`, `cancelled`); рейтинговые события в `events[]` не выводятся. Чужая или несуществующая бронь возвращает `404 booking_not_found`.
+
+`booking_events` заполняется в транзакциях бронирования, старта, завершения, отмены, неявки и исправления исхода. `rating_pending` создаётся с тем же `source_event_id`, что и `event_id` соответствующего события `operations.shift.*` в outbox. Консьюмер `RatingProjectionConsumer` (`app/rating_projection_consumer.py`, группа `RATING_PROJECTION_GROUP_ID`) читает `people.performer.rating.v1`; для новой группы существующий топик стартует с конца (`latest`), чтобы не переигрывать рейтинговые события до релиза, а отсутствующий топик — с начала (`earliest`), чтобы не потерять первые события. Консьюмер идемпотентно записывает `rating_applied` по `rating_event_id` и `source_event_id` и обновляет проекцию `rating_status`/`rating_delta`. Контрактные ошибки, отсутствие pending или назначения фиксируются в `person_event_failed` с алертом; ошибки БД повторяются ограниченное число раз.
+
+Проекция `performers` обновляет `rating`, `booking_blocked`, `block_reason`, `documents_status` из `people.performer.v1` и `/internal/performers/sync`, сохраняя значения при отсутствии полей. `booking_blocked=true` исключает исполнителя из допуска каталога и кампаний, но не блокирует вход, историю и просмотр офферов. Консьюмер `oms5.people.performer` делает ограниченное число попыток `PERSON_CONSUMER_MAX_ATTEMPTS`, затем фиксирует проблемное событие в `person_event_failed`, продвигает offset и продолжает партицию.
+
+Фоновый sweep (`app/offer_sweep.py`) под advisory lock переводит просроченные офферы `sent`/`viewed` в `expired` пачками `OFFER_SWEEP_BATCH_SIZE` с интервалом `OFFER_SWEEP_INTERVAL_SECONDS`, увеличивает `shift_offers.version`, пишет `operations.offer.lost` с `reason=expired` в `operations.offer.v1` и закрывает кампании без активных офферов. Статус смены не меняется; закрытые офферы и повторный sweep события не дублируют.
+
+`GET /internal/shifts` дополнительно возвращает `assigned_person_id`, `assigned_display_name`, `payable_id`, `payable_amount`, `payable_currency`, `payable_status`, `payable_reason`; при отсутствии payable поля равны `null`, смена остаётся в выдаче. Смены с `failure_reason=client_timesheet_missing` сохраняют исполнителя и `payable_status=owed`.
+
+Настройки: `RATING_PROJECTION_GROUP_ID=oms5.rating-projection`, `PERSON_CONSUMER_MAX_ATTEMPTS=5`, `OFFER_SWEEP_INTERVAL_SECONDS=60`, `OFFER_SWEEP_BATCH_SIZE=100`, `BOOKING_HISTORY_MAX_RANGE_DAYS=366`. Метрики: `oms5_rating_projection_total{result}`, `oms5_person_consumer_failed_total`, `oms5_offer_sweep_total{result}`, `oms5_offer_sweep_expired_total`, `oms5_booking_history_requests_total{result}`.

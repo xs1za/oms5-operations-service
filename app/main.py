@@ -45,7 +45,9 @@ from app.crypto import validate_offer_url_encryption_key
 from app.funnel_outbox import funnel_outbox_enabled, run_funnel_outbox
 from app.healthcheck.router import router as healthcheck_router
 from app.kafka import publish_event
+from app.offer_sweep import run_offer_sweep
 from app.person_consumer import run_person_consumer
+from app.rating_projection_consumer import run_rating_projection_consumer
 from app.settings import settings
 from app.storage import (
     ActiveRateCardExistsError,
@@ -78,6 +80,33 @@ def _catalog_path_kind(request: Request) -> str | None:
     return None
 
 
+def _booking_history_path_request(request: Request) -> bool:
+    if request.method != "GET":
+        return False
+    path = request.url.path.rstrip("/")
+    parts = path.split("/")
+    if path.endswith("/bookings"):
+        return True
+    return len(parts) >= 3 and parts[-2] == "bookings" and parts[-1] not in {"cancel"}
+
+
+def _booking_history_error_result(exc: StarletteHTTPException) -> str:
+    detail = exc.detail
+    if isinstance(detail, dict) and isinstance(detail.get("code"), str):
+        code = detail["code"]
+        if code in {"validation_error", "invalid_period", "invalid_cursor", "booking_not_found"}:
+            return code
+    if exc.status_code == 404:
+        return "booking_not_found"
+    if exc.status_code == 401:
+        return "unauthorized"
+    if exc.status_code == 403:
+        return "forbidden"
+    if exc.status_code == 422:
+        return "validation_error"
+    return str(exc.status_code)
+
+
 @app.exception_handler(RequestValidationError)
 async def request_validation_exception_handler(request: Request, exc: RequestValidationError) -> Response:
     if request.url.path.rstrip("/").endswith("/operations/settings"):
@@ -92,6 +121,17 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
         )
     if _catalog_path_kind(request) is not None:
         metrics.record_catalog_request("validation_error")
+    if _booking_history_path_request(request):
+        metrics.record_booking_history_request("validation_error")
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={
+                "detail": {
+                    "code": "validation_error",
+                    "message": "Invalid booking history query parameters",
+                }
+            },
+        )
     return await default_request_validation_exception_handler(request, exc)
 
 
@@ -109,6 +149,8 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
         else:
             result = str(exc.status_code)
         metrics.record_catalog_request(result)
+    if _booking_history_path_request(request):
+        metrics.record_booking_history_request(_booking_history_error_result(exc))
     return await default_http_exception_handler(request, exc)
 
 
@@ -511,8 +553,15 @@ class InternalShiftRead(BaseModel):
     status: str
     location: str | None = None
     assigned_performer_id: str | None = None
+    assigned_person_id: str | None = None
+    assigned_display_name: str | None = None
     close_reason: str | None = None
     failure_reason: str | None = None
+    payable_id: str | None = None
+    payable_amount: str | None = None
+    payable_currency: str | None = None
+    payable_status: str | None = None
+    payable_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -546,6 +595,14 @@ def initialize_database() -> None:
     _worker_threads.clear()
     if os.environ.get("ENABLE_PERSON_CONSUMER", "true").lower() not in {"0", "false", "no"}:
         thread = Thread(target=run_person_consumer, kwargs={"stop_event": _worker_stop_event}, daemon=False)
+        thread.start()
+        _worker_threads.append(thread)
+    if os.environ.get("ENABLE_RATING_CONSUMER", "true").lower() not in {"0", "false", "no"}:
+        thread = Thread(target=run_rating_projection_consumer, kwargs={"stop_event": _worker_stop_event}, daemon=False)
+        thread.start()
+        _worker_threads.append(thread)
+    if os.environ.get("ENABLE_OFFER_SWEEP", "true").lower() not in {"0", "false", "no"}:
+        thread = Thread(target=run_offer_sweep, kwargs={"stop_event": _worker_stop_event}, daemon=False)
         thread.start()
         _worker_threads.append(thread)
     if funnel_outbox_enabled():
@@ -1085,6 +1142,148 @@ def decode_catalog_cursor(cursor: str, filter_hash: str) -> tuple[datetime, str]
         raise api_error(422, "invalid_cursor", "Cursor is invalid") from None
 
 
+def _parse_booking_datetime(value: str | datetime | None, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return as_aware(value).astimezone(timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        raise api_error(422, "validation_error", f"{field_name} must be an RFC 3339 date-time") from None
+    return as_aware(parsed).astimezone(timezone.utc)
+
+
+def _normalize_booking_statuses(status: Any) -> list[str]:
+    if status is None:
+        return []
+    values: list[str] = []
+    raw_values = status if isinstance(status, (list, tuple)) else [status]
+    for raw in raw_values:
+        if not isinstance(raw, str):
+            raise api_error(422, "validation_error", "status must be booked, completed or cancelled")
+        parts = raw.split(",")
+        for part in parts:
+            item = part.strip()
+            if not item or item not in {"booked", "completed", "cancelled"}:
+                raise api_error(422, "validation_error", "status must be booked, completed or cancelled")
+            if item not in values:
+                values.append(item)
+    return sorted(values)
+
+
+def _booking_filter_hash(
+    *,
+    person_id: int,
+    statuses: list[str],
+    starts_at_from: datetime | None,
+    starts_at_to: datetime | None,
+    order: str,
+) -> str:
+    payload = {
+        "person_id": int(person_id),
+        "statuses": statuses,
+        "starts_at_from": utc_iso(starts_at_from) if starts_at_from is not None else None,
+        "starts_at_to": utc_iso(starts_at_to) if starts_at_to is not None else None,
+        "order": order,
+    }
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def encode_booking_cursor(starts_at: datetime, assignment_id: str, order: str, filter_hash: str) -> str:
+    body = {
+        "starts_at": utc_iso(as_aware(starts_at)),
+        "id": assignment_id,
+        "order": order,
+        "filter_hash": filter_hash,
+    }
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = hmac.new(_cursor_secret(), b"booking:" + raw, sha256).hexdigest()
+    envelope = {"body": body, "signature": signature}
+    return base64.urlsafe_b64encode(
+        json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+
+
+def decode_booking_cursor(cursor: str, filter_hash: str, order: str) -> tuple[datetime, str]:
+    if not isinstance(cursor, str) or not cursor:
+        raise api_error(422, "invalid_cursor", "Cursor is invalid")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        envelope = json.loads(raw.decode("utf-8"))
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("body"), dict):
+            raise ValueError("invalid envelope")
+        body = envelope["body"]
+        signature = envelope.get("signature")
+        if not isinstance(signature, str):
+            raise ValueError("missing signature")
+        body_raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        expected = hmac.new(_cursor_secret(), b"booking:" + body_raw, sha256).hexdigest()
+        if not compare_digest(signature, expected):
+            raise ValueError("bad signature")
+        if body.get("filter_hash") != filter_hash:
+            raise ValueError("filter mismatch")
+        if body.get("order") != order:
+            raise ValueError("order mismatch")
+        raw_starts_at = str(body["starts_at"])
+        parsed = datetime.fromisoformat(raw_starts_at.replace("Z", "+00:00"))
+        starts_at = as_aware(parsed).astimezone(timezone.utc)
+        assignment_id = str(body["id"])
+        UUID(assignment_id)
+        return starts_at, assignment_id
+    except (ValueError, TypeError, KeyError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+        raise api_error(422, "invalid_cursor", "Cursor is invalid") from None
+
+
+def _serialize_booking_history_item(row: dict[str, Any]) -> dict[str, Any]:
+    timesheet = None
+    if int(row.get("timesheet_count") or 0) > 0:
+        hours = Decimal(str(row.get("timesheet_hours") or 0)).quantize(
+            MONEY_QUANTUM, rounding=ROUND_HALF_UP
+        )
+        timesheet = {
+            "status": row.get("timesheet_status"),
+            "hours": float(hours),
+        }
+    rating_delta = None
+    if row.get("rating_delta") is not None:
+        rating_delta = float(
+            Decimal(str(row["rating_delta"])).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+        )
+    pay = _money_payload(
+        row.get("pay_rate"),
+        row.get("pay_currency"),
+        row.get("pay_unit"),
+        row.get("pay_total"),
+    )
+    return {
+        "booking_id": str(row["assignment_id"]),
+        "shift_id": str(row["shift_id"]),
+        "status": row["booking_status"],
+        "starts_at": utc_iso(as_aware(row["starts_at"])),
+        "ends_at": utc_iso(as_aware(row["ends_at"])),
+        "timezone": row.get("timezone") or CATALOG_DEFAULT_TIMEZONE,
+        "client": {
+            "name": row.get("client_name"),
+            "object_name": row.get("object_name"),
+        },
+        "location": {
+            "address": row.get("address"),
+            "city": row.get("city"),
+        },
+        "pay": pay,
+        "booked_at": _optional_utc_iso(row.get("assigned_at")),
+        "completed_at": _optional_utc_iso(row.get("completed_at")),
+        "cancelled_at": _optional_utc_iso(row.get("cancelled_at")),
+        "cancel_reason_code": row.get("cancel_reason_code"),
+        "cancel_initiator": row.get("cancel_initiator"),
+        "rating_delta": rating_delta,
+        "rating_status": row.get("rating_status") or "none",
+        "timesheet": timesheet,
+    }
+
+
 def calculate_pay_total(rate: Decimal, unit: str, starts_at: datetime, ends_at: datetime) -> Decimal:
     if unit == "shift":
         return rate.quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
@@ -1424,18 +1623,20 @@ def transition_shift(shift_id: str, payload: ShiftTransition, principal: dict = 
             if creates_completion_fact(payload.new_status, payload.close_reason):
                 fact = storage.prepare_shift_completion(connection, shift, history["occurred_at"])
                 if fact is not None:
+                    completed_event_id = str(uuid4())
                     events = [
                         {
                             "topic": outbox_module.TOPIC_SHIFT,
                             "aggregate_type": "shift",
                             "aggregate_id": shift_id,
                             "event_type": "operations.shift.completed",
+                            "event_id": completed_event_id,
                             "payload": {
                                 "assignment_id": fact["assignment_id"],
                                 "person_id": fact["person_id"],
                                 "performer_id": fact["performer_id"],
                                 "shift_id": shift_id,
-                                "completed_at": utc_iso(history["occurred_at"]),
+                                "completed_at": utc_iso(fact["occurred_at"]),
                             },
                             "person_id": fact["person_id"],
                             "assignment_id": fact["assignment_id"],
@@ -1456,6 +1657,17 @@ def transition_shift(shift_id: str, payload: ShiftTransition, principal: dict = 
                     ]
                     versions = storage._emit_events(connection, events)
                     explicit_version = int(versions[(outbox_module.TOPIC_SHIFT, "shift", shift_id)])
+                    storage.insert_rating_pending_event(
+                        connection,
+                        assignment_id=fact["assignment_id"],
+                        shift_id=shift_id,
+                        person_id=fact["person_id"],
+                        source_event_id=completed_event_id,
+                        occurred_at=fact["occurred_at"],
+                        reason="completed",
+                    )
+            if payload.new_status == ShiftStatus.EXECUTION:
+                storage.record_shift_started_event(connection, shift_id, history["occurred_at"])
         except BookingError as exc:
             raise_booking_error(exc)
         shift["status"] = payload.new_status
@@ -1463,6 +1675,8 @@ def transition_shift(shift_id: str, payload: ShiftTransition, principal: dict = 
         if payload.new_status == ShiftStatus.CLOSED:
             shift["close_reason"] = payload.close_reason
             shift["failure_reason"] = payload.failure_reason
+            if str(payload.close_reason) == str(CloseReason.PAID):
+                shift["rating_effect"] = "completed"
         if explicit_version is not None:
             shift = storage.update_shift(connection, shift, explicit_version=explicit_version)
         else:
@@ -2090,6 +2304,126 @@ def cancel_booking(
         raise
     except BookingError as exc:
         raise_booking_error(exc)
+
+
+@app.get("/bookings")
+def list_bookings(
+    response: Response = None,  # type: ignore[assignment]
+    status: list[str] | None = Query(default=None),
+    starts_at_from: str | None = None,
+    starts_at_to: str | None = None,
+    cursor: str | None = None,
+    limit: str | int | None = "20",
+    order: str = "desc",
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_role_required", "A performer role is required")
+    statuses = _normalize_booking_statuses(status)
+    if order not in {"asc", "desc"}:
+        raise api_error(422, "validation_error", "order must be asc or desc")
+    try:
+        limit_value = int(str(limit if limit is not None else "20").strip())
+    except (TypeError, ValueError):
+        raise api_error(422, "validation_error", "limit must be an integer from 1 to 50") from None
+    if limit_value < 1 or limit_value > 50:
+        raise api_error(422, "validation_error", "limit must be an integer from 1 to 50")
+    starts_from = _parse_booking_datetime(starts_at_from, "starts_at_from")
+    starts_to = _parse_booking_datetime(starts_at_to, "starts_at_to")
+    if starts_from is not None and starts_to is not None:
+        if starts_to < starts_from:
+            raise api_error(422, "invalid_period", "starts_at_to must be greater than or equal to starts_at_from")
+        if starts_to - starts_from > timedelta(days=settings.booking_history_max_range_days):
+            raise api_error(
+                422,
+                "invalid_period",
+                f"starts_at_to must not exceed {settings.booking_history_max_range_days} days from starts_at_from",
+            )
+    filter_hash = _booking_filter_hash(
+        person_id=int(person_id),
+        statuses=statuses,
+        starts_at_from=starts_from,
+        starts_at_to=starts_to,
+        order=order,
+    )
+    cursor_starts_at = None
+    cursor_assignment_id = None
+    if cursor is not None:
+        cursor_starts_at, cursor_assignment_id = decode_booking_cursor(cursor, filter_hash, order)
+    rows = storage.list_booking_history(
+        person_id=int(person_id),
+        statuses=statuses or None,
+        starts_at_from=starts_from,
+        starts_at_to=starts_to,
+        cursor_starts_at=cursor_starts_at,
+        cursor_assignment_id=cursor_assignment_id,
+        order=order,
+        limit=limit_value,
+    )
+    has_more = len(rows) > limit_value
+    page_rows = rows[:limit_value]
+    if has_more and page_rows and response is not None:
+        last = page_rows[-1]
+        response.headers["X-Next-Cursor"] = encode_booking_cursor(
+            last["starts_at"], str(last["assignment_id"]), order, filter_hash
+        )
+    items = [_serialize_booking_history_item(row) for row in page_rows]
+    metrics.record_booking_history_request("ok")
+    logger.info(
+        "Booking history listed",
+        extra={"result": "ok", "count": len(items), "assignment_id": None, "shift_id": None, "event_id": None},
+    )
+    return {"items": items}
+
+
+@app.get("/bookings/{booking_id}")
+def get_booking(
+    booking_id: str,
+    principal: dict = Depends(require_principal),
+) -> dict:
+    require_performer(principal)
+    person_id = principal_person_id(principal)
+    if person_id is None:
+        raise api_error(403, "performer_role_required", "A performer role is required")
+    try:
+        UUID(str(booking_id))
+    except (ValueError, TypeError, AttributeError):
+        raise api_error(404, "booking_not_found", "Booking not found") from None
+    row = storage.get_booking_history_item(person_id=int(person_id), booking_id=str(booking_id))
+    if row is None:
+        raise api_error(404, "booking_not_found", "Booking not found")
+    body = _serialize_booking_history_item(row)
+    events = storage.get_booking_events(str(booking_id))
+    body["shift"] = {
+        "shift_id": str(row["shift_id"]),
+        "status": row.get("shift_status"),
+        "starts_at": utc_iso(as_aware(row["starts_at"])),
+        "ends_at": utc_iso(as_aware(row["ends_at"])),
+        "timezone": row.get("timezone") or CATALOG_DEFAULT_TIMEZONE,
+        "description": row.get("description"),
+        "on_site_contact": row.get("on_site_contact"),
+    }
+    body["events"] = [
+        {
+            "type": event["type"],
+            "occurred_at": utc_iso(as_aware(event["occurred_at"])),
+            "metadata": event.get("metadata") or {},
+        }
+        for event in events
+    ]
+    metrics.record_booking_history_request("ok")
+    logger.info(
+        "Booking history detail returned",
+        extra={
+            "assignment_id": str(booking_id),
+            "shift_id": str(row["shift_id"]),
+            "event_id": None,
+            "result": "ok",
+        },
+    )
+    return body
 
 
 @app.post("/shifts/{shift_id}/absence-decisions")
