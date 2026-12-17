@@ -7,7 +7,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Iterator
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import psycopg
 from psycopg.errors import ExclusionViolation, LockNotAvailable, UniqueViolation
@@ -43,6 +43,11 @@ class RateCardArchivedError(Exception):
 
 class RateCardNotFoundError(Exception):
     pass
+TIMELINE_EVENT_TYPES = ("booked", "started", "completed", "cancelled")
+RATING_EVENT_TYPES = ("rating_pending", "rating_applied")
+RATING_REASONS = {"completed", "late_cancel", "no_show", "manual_adjustment"}
+RATING_OCCURRED_AT_FUTURE_TOLERANCE = timedelta(seconds=60)
+BOOKING_STATUSES = {"booked", "completed", "cancelled"}
 FUNNEL_STAGES = {
     "PERFORMER_BLANK",
     "PERFORMER_PROFILE",
@@ -447,9 +452,17 @@ class OperationalStorage:
 
     def _apply_performer_profile(self, connection, payload: dict[str, Any], person_id: int, now: datetime, aggregate_version: int) -> None:
         row = connection.execute(
-            "SELECT * FROM performers WHERE person_id = %s AND merged_into_performer_id IS NULL",
+            """
+            SELECT * FROM performers
+            WHERE person_id = %s
+            ORDER BY (merged_into_performer_id IS NULL) DESC, id
+            LIMIT 1
+            """,
             (person_id,),
         ).fetchone()
+        if row is not None and row.get("merged_into_performer_id") is not None:
+            # Merged duplicate events must never overwrite the canonical projection.
+            return
         display_name = (payload.get("display_name") or f"Performer {person_id}")[:255]
         status = payload.get("profile_status") or payload.get("status") or "active"
         incoming_rating = self._rating(payload.get("rating")) if payload.get("rating") is not None else None
@@ -681,6 +694,553 @@ class OperationalStorage:
                 (shift_id,),
             ).fetchall()
             return [normalize_row(row) for row in rows]  # type: ignore[misc]
+
+    # ------------------------------------------------------------------
+    # Booking history events and rating projection
+    # ------------------------------------------------------------------
+    def insert_booking_event(
+        self,
+        connection,
+        *,
+        assignment_id: str,
+        shift_id: str,
+        person_id: int,
+        event_type: str,
+        occurred_at: datetime,
+        metadata: dict[str, Any] | None = None,
+        source_event_id: str | None = None,
+        rating_event_id: str | None = None,
+        applied_delta: Decimal | None = None,
+        rating_status: str | None = None,
+        rating_delta: Decimal | None = None,
+    ) -> str | None:
+        """Insert one immutable booking event; duplicate timeline/rating rows are ignored."""
+        row = connection.execute(
+            """
+            INSERT INTO booking_events
+                (id, assignment_id, shift_id, person_id, event_type, source_event_id,
+                 occurred_at, metadata, rating_event_id, applied_delta,
+                 rating_status, rating_delta)
+            VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s::uuid,
+                    %s, %s, %s::uuid, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            """,
+            (
+                str(uuid4()), assignment_id, shift_id, int(person_id), event_type,
+                source_event_id, occurred_at, json_value(metadata or {}),
+                rating_event_id, applied_delta, rating_status, rating_delta,
+            ),
+        ).fetchone()
+        return str(row["id"]) if row is not None else None
+
+    def insert_timeline_event(
+        self,
+        connection,
+        *,
+        assignment_id: str,
+        shift_id: str,
+        person_id: int | None,
+        event_type: str,
+        occurred_at: datetime,
+        metadata: dict[str, Any] | None = None,
+    ) -> str | None:
+        if person_id is None:
+            return None
+        return self.insert_booking_event(
+            connection,
+            assignment_id=assignment_id,
+            shift_id=shift_id,
+            person_id=int(person_id),
+            event_type=event_type,
+            occurred_at=occurred_at,
+            metadata=metadata,
+        )
+
+    def insert_rating_pending_event(
+        self,
+        connection,
+        *,
+        assignment_id: str,
+        shift_id: str,
+        person_id: int | None,
+        source_event_id: str,
+        occurred_at: datetime,
+        reason: str,
+    ) -> str | None:
+        if person_id is None:
+            return None
+        return self.insert_booking_event(
+            connection,
+            assignment_id=assignment_id,
+            shift_id=shift_id,
+            person_id=int(person_id),
+            event_type="rating_pending",
+            source_event_id=source_event_id,
+            occurred_at=occurred_at,
+            metadata={"reason": reason},
+            rating_status="pending",
+        )
+
+    def record_person_event_failed(
+        self,
+        *,
+        event_id: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        payload: Any,
+        error_code: str,
+        attempts: int = 1,
+    ) -> bool:
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                INSERT INTO person_event_failed
+                    (event_id, topic, partition, "offset", payload, error_code, attempts, failed_at)
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (event_id) DO NOTHING
+                RETURNING event_id
+                """,
+                (
+                    event_id, topic, int(partition), int(offset),
+                    json_value(payload if isinstance(payload, (dict, list)) else {"raw": payload}),
+                    error_code[:100], max(int(attempts), 1),
+                ),
+            ).fetchone()
+            return row is not None
+
+    def is_person_event_failed(self, event_id: str) -> bool:
+        with self.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1
+                FROM person_event_failed
+                WHERE event_id = %s::uuid AND resolved_at IS NULL
+                LIMIT 1
+                """,
+                (event_id,),
+            ).fetchone()
+            return row is not None
+
+    def booking_rating_projection(self, connection, assignment_id: str) -> tuple[str, Decimal | None]:
+        row = connection.execute(
+            """
+            SELECT
+                EXISTS (
+                    SELECT 1 FROM booking_events e
+                    WHERE e.assignment_id = %s::uuid
+                      AND e.event_type IN ('rating_pending', 'rating_applied')
+                ) AS has_any,
+                EXISTS (
+                    SELECT 1 FROM booking_events p
+                    WHERE p.assignment_id = %s::uuid
+                      AND p.event_type = 'rating_pending'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM booking_events a
+                          WHERE a.assignment_id = p.assignment_id
+                            AND a.event_type = 'rating_applied'
+                            AND a.source_event_id = p.source_event_id
+                      )
+                ) AS has_pending,
+                COALESCE((
+                    SELECT SUM(e.applied_delta) FROM booking_events e
+                    WHERE e.assignment_id = %s::uuid
+                      AND e.event_type = 'rating_applied'
+                ), 0) AS applied_sum
+            """,
+            (assignment_id, assignment_id, assignment_id),
+        ).fetchone()
+        if not row or not row["has_any"]:
+            return "none", Decimal("0.00")
+        if row["has_pending"]:
+            return "pending", None
+        total = Decimal(str(row["applied_sum"] or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return "applied", total
+
+    @staticmethod
+    def _parse_uuid_value(value: Any, field_name: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{field_name}_invalid")
+        try:
+            return str(UUID(value))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError(f"{field_name}_invalid") from None
+
+    @staticmethod
+    def _parse_decimal_delta(value: Any) -> Decimal:
+        if value is None or isinstance(value, bool):
+            raise ValueError("applied_delta_invalid")
+        try:
+            delta = Decimal(str(value))
+        except Exception:
+            raise ValueError("applied_delta_invalid") from None
+        if not delta.is_finite():
+            raise ValueError("applied_delta_invalid")
+        quantized = delta.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if quantized != delta:
+            raise ValueError("applied_delta_invalid")
+        if abs(quantized) >= Decimal("1000"):
+            raise ValueError("applied_delta_invalid")
+        return quantized
+
+    @staticmethod
+    def _parse_rating_timestamp(value: Any, now: datetime) -> datetime:
+        if not isinstance(value, str) or not value:
+            raise ValueError("occurred_at_invalid")
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("occurred_at_invalid") from None
+        if parsed.tzinfo is None:
+            raise ValueError("occurred_at_invalid")
+        parsed = parsed.astimezone(timezone.utc)
+        if parsed > now + RATING_OCCURRED_AT_FUTURE_TOLERANCE:
+            raise ValueError("occurred_at_future")
+        return parsed
+
+    def _parse_rating_applied_event(self, event: dict[str, Any], now: datetime) -> dict[str, Any]:
+        if not isinstance(event, dict):
+            raise ValueError("event_invalid")
+        if event.get("event_type") != "people.performer.rating_applied.v1":
+            raise ValueError("event_type_invalid")
+        schema_version = event.get("schema_version", 1)
+        if isinstance(schema_version, bool):
+            raise ValueError("schema_version_invalid")
+        try:
+            schema_version_value = int(schema_version)
+        except (TypeError, ValueError):
+            raise ValueError("schema_version_invalid") from None
+        if schema_version_value != 1:
+            raise ValueError("schema_version_invalid")
+        envelope_event_id = self._parse_uuid_value(event.get("event_id"), "event_id")
+        self._parse_rating_timestamp(event.get("occurred_at"), now)
+        aggregate_id = self._parse_uuid_value(event.get("aggregate_id"), "aggregate_id")
+        if event.get("aggregate_type") not in (None, "assignment"):
+            raise ValueError("aggregate_type_invalid")
+        envelope_version = event.get("aggregate_version")
+        if isinstance(envelope_version, bool) or not isinstance(envelope_version, int) or envelope_version < 1:
+            raise ValueError("aggregate_version_invalid")
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError("payload_invalid")
+        rating_event_id = self._parse_uuid_value(payload.get("event_id"), "payload_event_id")
+        source_event_id = self._parse_uuid_value(payload.get("source_event_id"), "source_event_id")
+        assignment_id = self._parse_uuid_value(payload.get("assignment_id"), "assignment_id")
+        shift_id = self._parse_uuid_value(payload.get("shift_id"), "shift_id")
+        if assignment_id != aggregate_id:
+            raise ValueError("assignment_mismatch")
+        person_raw = payload.get("person_id")
+        if isinstance(person_raw, bool):
+            raise ValueError("person_id_invalid")
+        if isinstance(person_raw, int):
+            person_id = person_raw
+        elif isinstance(person_raw, str) and person_raw.isdigit():
+            person_id = int(person_raw)
+        else:
+            raise ValueError("person_id_invalid")
+        if person_id <= 0:
+            raise ValueError("person_id_invalid")
+        reason = payload.get("reason")
+        if reason not in RATING_REASONS:
+            raise ValueError("reason_invalid")
+        applied_delta = self._parse_decimal_delta(payload.get("applied_delta"))
+        occurred_at = self._parse_rating_timestamp(payload.get("occurred_at"), now)
+        payload_version = payload.get("aggregate_version", envelope_version)
+        if isinstance(payload_version, bool):
+            raise ValueError("aggregate_version_invalid")
+        try:
+            payload_version_value = int(payload_version)
+        except (TypeError, ValueError):
+            raise ValueError("aggregate_version_invalid") from None
+        if payload_version_value != int(envelope_version):
+            raise ValueError("aggregate_version_invalid")
+        return {
+            "envelope_event_id": envelope_event_id,
+            "rating_event_id": rating_event_id,
+            "source_event_id": source_event_id,
+            "person_id": person_id,
+            "assignment_id": assignment_id,
+            "shift_id": shift_id,
+            "reason": reason,
+            "applied_delta": applied_delta,
+            "occurred_at": occurred_at,
+            "aggregate_version": int(envelope_version),
+        }
+
+    def _record_failed_in_connection(
+        self,
+        connection,
+        *,
+        event_id: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        payload: Any,
+        error_code: str,
+        attempts: int = 1,
+    ) -> bool:
+        row = connection.execute(
+            """
+            INSERT INTO person_event_failed
+                (event_id, topic, partition, "offset", payload, error_code, attempts, failed_at)
+            VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, now())
+            ON CONFLICT (event_id) DO NOTHING
+            RETURNING event_id
+            """,
+            (
+                event_id, topic, int(partition), int(offset),
+                json_value(payload if isinstance(payload, (dict, list)) else {"raw": payload}),
+                error_code[:100], max(int(attempts), 1),
+            ),
+        ).fetchone()
+        return row is not None
+
+    def apply_rating_applied_event(
+        self,
+        event: dict[str, Any],
+        *,
+        topic: str = "people.performer.rating.v1",
+        partition: int = 0,
+        offset: int = 0,
+        attempts: int = 1,
+    ) -> str:
+        now = utcnow()
+        try:
+            parsed = self._parse_rating_applied_event(event, now)
+        except ValueError as exc:
+            error_code = str(exc) or "contract_error"
+            event_id = event.get("event_id") if isinstance(event, dict) else None
+            try:
+                event_id = self._parse_uuid_value(event_id, "event_id")
+            except ValueError:
+                try:
+                    payload_id = (event.get("payload") or {}).get("event_id") if isinstance(event, dict) else None
+                    event_id = self._parse_uuid_value(payload_id, "event_id")
+                except Exception:
+                    event_id = str(uuid5(NAMESPACE_URL, f"oms5-rating-invalid:{json.dumps(event, sort_keys=True, default=str)}"))
+            inserted = self.record_person_event_failed(
+                event_id=event_id,
+                topic=topic,
+                partition=partition,
+                offset=offset,
+                payload=event,
+                error_code=error_code,
+                attempts=attempts,
+            )
+            if inserted:
+                metrics.record_rating_projection("failed")
+                logger.error(
+                    "Rating projection event rejected by contract",
+                    extra={
+                        "event_id": event_id,
+                        "result": "failed",
+                        "error_code": error_code,
+                        "alert": "rating_projection_failed",
+                    },
+                )
+            else:
+                logger.info(
+                    "Rating projection contract error already recorded",
+                    extra={
+                        "event_id": event_id,
+                        "result": "duplicate",
+                        "error_code": error_code,
+                    },
+                )
+            return "failed"
+
+        assignment_id = parsed["assignment_id"]
+        with self.connection() as connection:
+            assignment = connection.execute(
+                """
+                SELECT sa.id, sa.shift_id, p.person_id, p.id AS performer_id
+                FROM shift_assignments sa
+                LEFT JOIN performers p ON p.id = sa.performer_id
+                WHERE sa.id::text = %s
+                FOR UPDATE OF sa
+                """,
+                (assignment_id,),
+            ).fetchone()
+            if assignment is None:
+                self._record_failed_in_connection(
+                    connection,
+                    event_id=parsed["envelope_event_id"],
+                    topic=topic,
+                    partition=partition,
+                    offset=offset,
+                    payload=event,
+                    error_code="assignment_not_found",
+                    attempts=attempts,
+                )
+                metrics.record_rating_projection("ignored")
+                logger.warning(
+                    "Rating projection event ignored: assignment not found",
+                    extra={
+                        "event_id": parsed["envelope_event_id"],
+                        "assignment_id": assignment_id,
+                        "shift_id": parsed["shift_id"],
+                        "result": "ignored",
+                        "error_code": "assignment_not_found",
+                        "alert": "rating_projection_failed",
+                    },
+                )
+                return "ignored"
+
+            duplicate = connection.execute(
+                """
+                SELECT 1 FROM booking_events
+                WHERE rating_event_id = %s::uuid
+                   OR (
+                       assignment_id = %s::uuid
+                       AND event_type = 'rating_applied'
+                       AND source_event_id = %s::uuid
+                   )
+                LIMIT 1
+                """,
+                (parsed["rating_event_id"], assignment_id, parsed["source_event_id"]),
+            ).fetchone()
+            if duplicate is not None:
+                metrics.record_rating_projection("duplicate")
+                logger.info(
+                    "Rating projection event duplicate",
+                    extra={
+                        "event_id": parsed["envelope_event_id"],
+                        "assignment_id": assignment_id,
+                        "shift_id": parsed["shift_id"],
+                        "result": "duplicate",
+                    },
+                )
+                return "duplicate"
+
+            pending = connection.execute(
+                """
+                SELECT * FROM booking_events
+                WHERE assignment_id = %s::uuid
+                  AND event_type = 'rating_pending'
+                  AND source_event_id = %s::uuid
+                FOR UPDATE
+                """,
+                (assignment_id, parsed["source_event_id"]),
+            ).fetchone()
+            if pending is None:
+                inserted = self._record_failed_in_connection(
+                    connection,
+                    event_id=parsed["envelope_event_id"],
+                    topic=topic,
+                    partition=partition,
+                    offset=offset,
+                    payload=event,
+                    error_code="rating_pending_not_found",
+                    attempts=attempts,
+                )
+                if inserted:
+                    metrics.record_rating_projection("failed")
+                    logger.error(
+                        "Rating projection event has no matching pending event",
+                        extra={
+                            "event_id": parsed["envelope_event_id"],
+                            "assignment_id": assignment_id,
+                            "shift_id": parsed["shift_id"],
+                            "result": "failed",
+                            "error_code": "rating_pending_not_found",
+                            "alert": "rating_projection_failed",
+                        },
+                    )
+                else:
+                    logger.info(
+                        "Rating projection pending-not-found error already recorded",
+                        extra={
+                            "event_id": parsed["envelope_event_id"],
+                            "assignment_id": assignment_id,
+                            "shift_id": parsed["shift_id"],
+                            "result": "duplicate",
+                            "error_code": "rating_pending_not_found",
+                        },
+                    )
+                return "failed"
+
+            existing_sum = connection.execute(
+                """
+                SELECT COALESCE(SUM(applied_delta), 0) AS total
+                FROM booking_events
+                WHERE assignment_id = %s::uuid AND event_type = 'rating_applied'
+                """,
+                (assignment_id,),
+            ).fetchone()["total"]
+            still_pending = connection.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM booking_events p
+                    WHERE p.assignment_id = %s::uuid
+                      AND p.event_type = 'rating_pending'
+                      AND p.source_event_id <> %s::uuid
+                      AND NOT EXISTS (
+                          SELECT 1 FROM booking_events a
+                          WHERE a.assignment_id = p.assignment_id
+                            AND a.event_type = 'rating_applied'
+                            AND a.source_event_id = p.source_event_id
+                      )
+                ) AS pending
+                """,
+                (assignment_id, parsed["source_event_id"]),
+            ).fetchone()["pending"]
+            total_after = (
+                Decimal(str(existing_sum or 0)) + parsed["applied_delta"]
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            projection_status = "pending" if still_pending else "applied"
+            projection_delta = None if still_pending else total_after
+            self.insert_booking_event(
+                connection,
+                assignment_id=assignment_id,
+                shift_id=str(assignment["shift_id"]),
+                person_id=parsed["person_id"],
+                event_type="rating_applied",
+                source_event_id=parsed["source_event_id"],
+                rating_event_id=parsed["rating_event_id"],
+                occurred_at=parsed["occurred_at"],
+                applied_delta=parsed["applied_delta"],
+                metadata={"reason": parsed["reason"]},
+                rating_status=projection_status,
+                rating_delta=projection_delta,
+            )
+            metrics.record_rating_projection("applied")
+            logger.info(
+                "Rating projection event applied",
+                extra={
+                    "event_id": parsed["envelope_event_id"],
+                    "assignment_id": assignment_id,
+                    "shift_id": parsed["shift_id"],
+                    "result": "applied",
+                    "rating_event_id": parsed["rating_event_id"],
+                },
+            )
+            return "applied"
+
+    def record_shift_started_event(self, connection, shift_id: str, occurred_at: datetime) -> str | None:
+        assignment = connection.execute(
+            """
+            SELECT * FROM shift_assignments
+            WHERE shift_id = %s AND status = 'assigned' AND removed_at IS NULL
+            ORDER BY assigned_at DESC, id DESC
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (shift_id,),
+        ).fetchone()
+        if assignment is None:
+            return None
+        assignment = normalize_row(assignment)
+        person_id, _performer = self._assignment_person(connection, {"id": shift_id}, assignment)
+        return self.insert_timeline_event(
+            connection,
+            assignment_id=assignment["id"],
+            shift_id=assignment["shift_id"],
+            person_id=person_id,
+            event_type="started",
+            occurred_at=occurred_at,
+            metadata={},
+        )
 
     def create_campaign(self, campaign: dict[str, Any], offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         with self.connection() as connection:
@@ -1038,7 +1598,18 @@ class OperationalStorage:
         if assignment is None:
             return None
         assignment = normalize_row(assignment)
+        person_id, _performer = self._assignment_person(connection, shift, assignment)
         if assignment.get("completed_at") is not None:
+            completed_at = assignment["completed_at"]
+            self.insert_timeline_event(
+                connection,
+                assignment_id=assignment["id"],
+                shift_id=assignment["shift_id"],
+                person_id=person_id,
+                event_type="completed",
+                occurred_at=completed_at,
+                metadata={},
+            )
             existing_funnel = connection.execute(
                 """
                 SELECT 1 FROM operations_outbox
@@ -1049,7 +1620,6 @@ class OperationalStorage:
             ).fetchone()
             if existing_funnel is not None:
                 return None
-            completed_at = assignment["completed_at"]
         else:
             completed_at = occurred_at
             connection.execute(
@@ -1062,6 +1632,15 @@ class OperationalStorage:
             )
             assignment["status"] = "completed"
             assignment["completed_at"] = completed_at
+            self.insert_timeline_event(
+                connection,
+                assignment_id=assignment["id"],
+                shift_id=assignment["shift_id"],
+                person_id=person_id,
+                event_type="completed",
+                occurred_at=completed_at,
+                metadata={},
+            )
         self.upsert_payable(
             connection,
             shift,
@@ -1070,7 +1649,6 @@ class OperationalStorage:
             status="owed",
             now=occurred_at,
         )
-        person_id, _performer = self._assignment_person(connection, shift, assignment)
         if person_id is None:
             logger.warning(
                 "Funnel completion fact skipped: person_id is missing",
@@ -1178,15 +1756,48 @@ class OperationalStorage:
         with self.connection() as connection:
             rows = connection.execute(
                 """
-                SELECT id, client_id, starts_at, ends_at, status, location,
-                       assigned_performer_id, close_reason, failure_reason, created_at, updated_at
-                FROM shifts
-                WHERE starts_at >= %s AND starts_at <= %s
-                ORDER BY starts_at, id
+                SELECT s.id, s.client_id, s.starts_at, s.ends_at, s.status, s.location,
+                       s.assigned_performer_id, s.close_reason, s.failure_reason,
+                       s.created_at, s.updated_at,
+                       p.person_id AS assigned_person_id,
+                       p.display_name AS assigned_display_name,
+                       pp.id AS payable_id,
+                       pp.amount AS payable_amount,
+                       pp.currency AS payable_currency,
+                       pp.status AS payable_status,
+                       pp.reason AS payable_reason
+                FROM shifts s
+                LEFT JOIN performers p ON p.id = s.assigned_performer_id
+                LEFT JOIN LATERAL (
+                    SELECT p2.id, p2.amount, p2.currency, p2.status, p2.reason
+                    FROM shift_assignments sa2
+                    JOIN performer_payables p2 ON p2.assignment_id = sa2.id
+                    WHERE sa2.shift_id = s.id
+                      AND sa2.performer_id = s.assigned_performer_id
+                    ORDER BY (sa2.removed_at IS NULL) DESC, sa2.assigned_at DESC, sa2.id DESC
+                    LIMIT 1
+                ) pp ON TRUE
+                WHERE s.starts_at >= %s AND s.starts_at <= %s
+                ORDER BY s.starts_at, s.id
                 """,
                 (starts_at_from, starts_at_to),
             ).fetchall()
-            return [normalize_row(row) for row in rows]  # type: ignore[misc]
+            result: list[dict[str, Any]] = []
+            for raw in rows:
+                row = normalize_row(raw)
+                assert row is not None
+                if row.get("assigned_person_id") is not None:
+                    row["assigned_person_id"] = str(row["assigned_person_id"])
+                if row.get("payable_id") is not None:
+                    row["payable_id"] = str(row["payable_id"])
+                if row.get("payable_amount") is not None:
+                    row["payable_amount"] = str(
+                        Decimal(str(row["payable_amount"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    )
+                if isinstance(row.get("payable_currency"), str):
+                    row["payable_currency"] = row["payable_currency"].strip()
+                result.append(row)
+            return result
 
     @staticmethod
     def reporting_period_deadline(starts_at: datetime) -> datetime:
@@ -1313,14 +1924,17 @@ class OperationalStorage:
                                     completion_basis="client_timesheet_missing",
                                 )
                                 shift_events: list[dict[str, Any]] = []
+                                completed_event_id: str | None = None
                                 if fact is not None:
                                     person_id = fact["person_id"]
                                     assignment_id = fact["assignment_id"]
+                                    completed_event_id = str(uuid4())
                                     shift_events.append({
                                         "topic": outbox_module.TOPIC_SHIFT,
                                         "aggregate_type": "shift",
                                         "aggregate_id": shift["id"],
                                         "event_type": "operations.shift.completed",
+                                        "event_id": completed_event_id,
                                         "payload": {
                                             "assignment_id": assignment_id,
                                             "person_id": person_id,
@@ -1348,6 +1962,16 @@ class OperationalStorage:
                                         "occurred_at": now,
                                     })
                                 versions = self._emit_events(connection, shift_events) if shift_events else {}
+                                if fact is not None and completed_event_id is not None:
+                                    self.insert_rating_pending_event(
+                                        connection,
+                                        assignment_id=fact["assignment_id"],
+                                        shift_id=shift["id"],
+                                        person_id=fact["person_id"],
+                                        source_event_id=completed_event_id,
+                                        occurred_at=fact["occurred_at"],
+                                        reason="completed",
+                                    )
                                 shift_version = versions.get(
                                     (outbox_module.TOPIC_SHIFT, "shift", shift["id"]),
                                     int(shift.get("version") or 0),
@@ -1877,6 +2501,15 @@ class OperationalStorage:
             raise BookingError(409, code, "Shift already has an active assignment") from exc
 
         assignment = normalize_row(assignment_row)
+        self.insert_timeline_event(
+            connection,
+            assignment_id=assignment["id"],
+            shift_id=shift_id,
+            person_id=person_id,
+            event_type="booked",
+            occurred_at=assigned_at,
+            metadata={"source": source},
+        )
         # Update offer states and close the active campaign in the same transaction.
         performer_ids = {str(offer["performer_id"]) for offer in all_active_offers}
         if winning_offer is not None:
@@ -2092,11 +2725,13 @@ class OperationalStorage:
                 "SELECT person_id FROM performers WHERE id = %s", (assignment["performer_id"],)
             ).fetchone()
             person_id = row["person_id"] if row else None
+        cancel_event_id = str(uuid4())
         outbox_events: list[dict[str, Any]] = [{
             "topic": outbox_module.TOPIC_SHIFT,
             "aggregate_type": "shift",
             "aggregate_id": shift["id"],
             "event_type": "operations.shift.assignment_cancelled",
+            "event_id": cancel_event_id,
             "payload": {
                 "assignment_id": assignment_id,
                 "person_id": int(person_id) if person_id is not None else None,
@@ -2140,6 +2775,25 @@ class OperationalStorage:
             })
         versions = self._emit_events(connection, outbox_events)
         shift_version = versions[(outbox_module.TOPIC_SHIFT, "shift", shift["id"])]
+        self.insert_timeline_event(
+            connection,
+            assignment_id=assignment_id,
+            shift_id=shift["id"],
+            person_id=int(person_id) if person_id is not None else None,
+            event_type="cancelled",
+            occurred_at=cancelled_at,
+            metadata={"cancel_reason_code": reason_code, "cancelled_by": "performer"},
+        )
+        if late_cancellation and person_id is not None:
+            self.insert_rating_pending_event(
+                connection,
+                assignment_id=assignment_id,
+                shift_id=shift["id"],
+                person_id=int(person_id),
+                source_event_id=cancel_event_id,
+                occurred_at=cancelled_at,
+                reason="late_cancel",
+            )
         from_status = shift["status"]
         shift.update({
             "status": "A20_SOURCING",
@@ -2228,11 +2882,13 @@ class OperationalStorage:
             ).fetchone()
             person_id = row["person_id"] if row else None
         deadline_hours = int(self._get_setting_conn(connection, "cancellation_deadline_hours", 24) or 24)
+        cancel_event_id = str(uuid4())
         outbox_events: list[dict[str, Any]] = [{
             "topic": outbox_module.TOPIC_SHIFT,
             "aggregate_type": "shift",
             "aggregate_id": shift["id"],
             "event_type": "operations.shift.assignment_cancelled",
+            "event_id": cancel_event_id,
             "payload": {
                 "assignment_id": assignment["id"],
                 "person_id": int(person_id) if person_id is not None else None,
@@ -2287,6 +2943,15 @@ class OperationalStorage:
             })
         versions = self._emit_events(connection, outbox_events)
         shift["version"] = versions[(outbox_module.TOPIC_SHIFT, "shift", shift["id"])]
+        self.insert_timeline_event(
+            connection,
+            assignment_id=assignment["id"],
+            shift_id=shift["id"],
+            person_id=int(person_id) if person_id is not None else None,
+            event_type="cancelled",
+            occurred_at=now,
+            metadata={"cancel_reason_code": reason_code, "cancelled_by": cancelled_by},
+        )
         if clear_shift_assignment:
             shift["assigned_performer_id"] = None
             shift["assigned_performer_person_id"] = None
@@ -2386,6 +3051,8 @@ class OperationalStorage:
             (shift_id, revision, decision, comment, decided_by_user_id, moment),
         )
         outbox_events: list[dict[str, Any]] = []
+        pending_event_id: str | None = None
+        pending_reason: str | None = None
         if decision == "confirmed":
             if assignment is not None:
                 self.cancel_payable(connection, assignment["id"], moment)
@@ -2398,11 +3065,13 @@ class OperationalStorage:
                 "revision": revision,
                 "rating_effect": "no_show",
             }
+            no_show_event_id = str(uuid4())
             outbox_events.append({
                 "topic": outbox_module.TOPIC_SHIFT,
                 "aggregate_type": "shift",
                 "aggregate_id": shift_id,
                 "event_type": "operations.shift.no_show",
+                "event_id": no_show_event_id,
                 "payload": payload,
                 "person_id": person_id,
                 "assignment_id": assignment["id"] if assignment is not None else None,
@@ -2410,6 +3079,9 @@ class OperationalStorage:
                 "current_version": shift.get("version"),
                 "mirror": "shift",
             })
+            if assignment is not None:
+                pending_event_id = no_show_event_id
+                pending_reason = "no_show"
             shift.update({
                 "verification_required": False,
                 "verification_reason": None,
@@ -2427,6 +3099,7 @@ class OperationalStorage:
                     status="owed",
                     now=moment,
                 )
+            previous_rating_effect = shift.get("rating_effect") or "none"
             payload = {
                 "shift_id": shift_id,
                 "assignment_id": assignment["id"] if assignment is not None else None,
@@ -2435,16 +3108,18 @@ class OperationalStorage:
                 "occurred_at": utc_iso(moment),
                 "previous_close_reason": shift.get("close_reason"),
                 "previous_failure_reason": shift.get("failure_reason"),
-                "previous_rating_effect": shift.get("rating_effect") or "none",
+                "previous_rating_effect": previous_rating_effect,
                 "close_reason": "paid",
                 "failure_reason": None,
                 "rating_effect": "none",
             }
+            outcome_event_id = str(uuid4())
             outbox_events.append({
                 "topic": outbox_module.TOPIC_SHIFT,
                 "aggregate_type": "shift",
                 "aggregate_id": shift_id,
                 "event_type": "operations.shift.outcome_corrected",
+                "event_id": outcome_event_id,
                 "payload": payload,
                 "person_id": person_id,
                 "assignment_id": assignment["id"] if assignment is not None else None,
@@ -2452,6 +3127,9 @@ class OperationalStorage:
                 "current_version": shift.get("version"),
                 "mirror": "shift",
             })
+            if assignment is not None and previous_rating_effect != "none":
+                pending_event_id = outcome_event_id
+                pending_reason = "manual_adjustment"
             shift.update({
                 "verification_required": False,
                 "verification_reason": None,
@@ -2463,6 +3141,16 @@ class OperationalStorage:
             })
         versions = self._emit_events(connection, outbox_events)
         shift_version = versions[(outbox_module.TOPIC_SHIFT, "shift", shift_id)]
+        if pending_event_id is not None and assignment is not None:
+            self.insert_rating_pending_event(
+                connection,
+                assignment_id=assignment["id"],
+                shift_id=shift_id,
+                person_id=person_id,
+                source_event_id=pending_event_id,
+                occurred_at=moment,
+                reason=pending_reason or "manual_adjustment",
+            )
         updated_shift = self.update_shift(connection, shift, explicit_version=shift_version)
         return {
             "decision": decision,
@@ -2540,11 +3228,13 @@ class OperationalStorage:
                 corrected_by_user_id, moment,
             ),
         )
+        outcome_event_id = str(uuid4())
         outbox_events: list[dict[str, Any]] = [{
             "topic": outbox_module.TOPIC_SHIFT,
             "aggregate_type": "shift",
             "aggregate_id": shift_id,
             "event_type": "operations.shift.outcome_corrected",
+            "event_id": outcome_event_id,
             "payload": {
                 "shift_id": shift_id,
                 "assignment_id": assignment["id"] if assignment is not None else None,
@@ -2587,6 +3277,16 @@ class OperationalStorage:
             })
         versions = self._emit_events(connection, outbox_events)
         shift_version = versions[(outbox_module.TOPIC_SHIFT, "shift", shift_id)]
+        if assignment is not None and previous_rating_effect != new_rating_effect:
+            self.insert_rating_pending_event(
+                connection,
+                assignment_id=assignment["id"],
+                shift_id=shift_id,
+                person_id=person_id,
+                source_event_id=outcome_event_id,
+                occurred_at=moment,
+                reason="manual_adjustment",
+            )
         shift.update({
             "close_reason": close_reason,
             "failure_reason": failure_reason,
@@ -2993,6 +3693,472 @@ class OperationalStorage:
                 (shift_id, performer_id),
             ).fetchone()
             return normalize_row(row)
+
+    # ------------------------------------------------------------------
+    # Booking history queries
+    # ------------------------------------------------------------------
+    BOOKING_HISTORY_BASE = """
+        WITH RECURSIVE client_tree AS (
+            SELECT id AS leaf_id, id AS node_id, parent_client_id
+            FROM clients
+            UNION ALL
+            SELECT ct.leaf_id, c.id, c.parent_client_id
+            FROM client_tree ct
+            JOIN clients c ON c.id = ct.parent_client_id
+        ),
+        client_root AS (
+            SELECT ct.leaf_id AS client_id, c.name AS root_name
+            FROM client_tree ct
+            JOIN clients c ON c.id = ct.node_id
+            WHERE c.parent_client_id IS NULL
+        ),
+        booking_base AS (
+            SELECT
+                sa.id AS assignment_id,
+                sa.shift_id,
+                sa.performer_id,
+                sa.status AS assignment_status,
+                sa.assigned_at,
+                sa.completed_at,
+                sa.removed_at,
+                COALESCE(sa.cancelled_at, sa.removed_at) AS cancelled_at,
+                sa.cancel_reason_code,
+                sa.cancelled_by AS cancel_initiator,
+                sa.pay_rate,
+                sa.pay_currency,
+                sa.pay_unit,
+                sa.pay_total,
+                s.status AS shift_status,
+                s.starts_at,
+                s.ends_at,
+                s.close_reason,
+                s.failure_reason,
+                s.description,
+                s.on_site_contact,
+                c.name AS object_name,
+                COALESCE(cr.root_name, c.name) AS client_name,
+                c.address,
+                c.city,
+                COALESCE(NULLIF(trim(COALESCE(c.timezone, '')), ''), 'Europe/Moscow') AS timezone,
+                CASE
+                    WHEN sa.status = 'cancelled'
+                         OR sa.removed_at IS NOT NULL
+                         OR s.close_reason IN ('canceled', 'deleted')
+                         OR s.failure_reason = 'absence'
+                        THEN 'cancelled'
+                    WHEN sa.status = 'completed'
+                         OR sa.completed_at IS NOT NULL
+                         OR s.close_reason = 'paid'
+                        THEN 'completed'
+                    ELSE 'booked'
+                END AS booking_status,
+                ts.cnt AS timesheet_count,
+                ts.latest_status AS timesheet_status,
+                ts.total_hours AS timesheet_hours,
+                rt.has_any AS rating_has_any,
+                rt.has_pending AS rating_has_pending,
+                rt.applied_sum AS rating_applied_sum
+            FROM shift_assignments sa
+            JOIN shifts s ON s.id = sa.shift_id
+            JOIN clients c ON c.id = s.client_id
+            LEFT JOIN client_root cr ON cr.client_id = c.id
+            LEFT JOIN LATERAL (
+                SELECT count(*) AS cnt,
+                       SUM(t.hours) AS total_hours,
+                       (
+                           SELECT t2.status
+                           FROM timesheets t2
+                           WHERE t2.shift_id = sa.shift_id
+                           ORDER BY t2.created_at DESC, t2.id DESC
+                           LIMIT 1
+                       ) AS latest_status
+                FROM timesheets t
+                WHERE t.shift_id = sa.shift_id
+            ) ts ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT
+                    EXISTS (
+                        SELECT 1 FROM booking_events e
+                        WHERE e.assignment_id::text = sa.id::text
+                          AND e.event_type IN ('rating_pending', 'rating_applied')
+                    ) AS has_any,
+                    EXISTS (
+                        SELECT 1 FROM booking_events p
+                        WHERE p.assignment_id::text = sa.id::text
+                          AND p.event_type = 'rating_pending'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM booking_events a
+                              WHERE a.assignment_id = p.assignment_id
+                                AND a.event_type = 'rating_applied'
+                                AND a.source_event_id = p.source_event_id
+                          )
+                    ) AS has_pending,
+                    COALESCE((
+                        SELECT SUM(e.applied_delta) FROM booking_events e
+                        WHERE e.assignment_id::text = sa.id::text
+                          AND e.event_type = 'rating_applied'
+                    ), 0) AS applied_sum
+            ) rt ON TRUE
+            WHERE sa.performer_id = ANY(%s)
+        )
+    """
+
+    @staticmethod
+    def _history_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+        result = normalize_row(row)
+        assert result is not None
+        if result.get("timesheet_count") is not None:
+            result["timesheet_count"] = int(result["timesheet_count"])
+        if result.get("timesheet_hours") is not None:
+            result["timesheet_hours"] = Decimal(str(result["timesheet_hours"])).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        if result.get("rating_delta") is not None:
+            result["rating_delta"] = Decimal(str(result["rating_delta"])).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        if not result.get("rating_has_any"):
+            result["rating_status"] = "none"
+            result["rating_delta"] = Decimal("0.00")
+        elif result.get("rating_has_pending"):
+            result["rating_status"] = "pending"
+            result["rating_delta"] = None
+        else:
+            result["rating_status"] = "applied"
+            result["rating_delta"] = Decimal(str(result.get("rating_applied_sum") or 0)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        return result
+
+    def _history_performer_ids(self, connection, person_id: int) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT id FROM performers
+            WHERE person_id = %s
+               OR merged_into_performer_id IN (
+                   SELECT id FROM performers WHERE person_id = %s
+               )
+            """,
+            (person_id, person_id),
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
+
+    def list_booking_history(
+        self,
+        *,
+        person_id: int,
+        statuses: list[str] | None = None,
+        starts_at_from: datetime | None = None,
+        starts_at_to: datetime | None = None,
+        cursor_starts_at: datetime | None = None,
+        cursor_assignment_id: str | None = None,
+        order: str = "desc",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        order_sql = "ASC" if order == "asc" else "DESC"
+        with self.connection() as connection:
+            performer_ids = self._history_performer_ids(connection, person_id)
+            if not performer_ids:
+                return []
+            params: list[Any] = [performer_ids]
+            conditions: list[str] = []
+            if statuses:
+                conditions.append("booking_status = ANY(%s)")
+                params.append(list(statuses))
+            if starts_at_from is not None:
+                conditions.append("starts_at >= %s")
+                params.append(starts_at_from)
+            if starts_at_to is not None:
+                conditions.append("starts_at <= %s")
+                params.append(starts_at_to)
+            if cursor_starts_at is not None and cursor_assignment_id is not None:
+                operator = ">" if order == "asc" else "<"
+                conditions.append(f"(starts_at, assignment_id::text) {operator} (%s, %s)")
+                params.extend([cursor_starts_at, cursor_assignment_id])
+            params.append(int(limit) + 1)
+            where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+            query = (
+                self.BOOKING_HISTORY_BASE
+                + """
+                SELECT bb.*,
+                       CASE
+                           WHEN NOT bb.rating_has_any THEN 'none'
+                           WHEN bb.rating_has_pending THEN 'pending'
+                           ELSE 'applied'
+                       END AS rating_status,
+                       CASE
+                           WHEN NOT bb.rating_has_any THEN 0.00
+                           WHEN bb.rating_has_pending THEN NULL
+                           ELSE ROUND(bb.rating_applied_sum, 2)
+                       END AS rating_delta
+                FROM booking_base bb
+                """
+                + where_sql
+                + f" ORDER BY starts_at {order_sql}, assignment_id::text {order_sql} LIMIT %s"
+            )
+            rows = connection.execute(query, params).fetchall()
+            return [self._history_row_to_dict(row) for row in rows]
+
+    def get_booking_history_item(self, *, person_id: int, booking_id: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            performer_ids = self._history_performer_ids(connection, person_id)
+            if not performer_ids:
+                return None
+            query = (
+                self.BOOKING_HISTORY_BASE
+                + """
+                SELECT bb.*,
+                       CASE
+                           WHEN NOT bb.rating_has_any THEN 'none'
+                           WHEN bb.rating_has_pending THEN 'pending'
+                           ELSE 'applied'
+                       END AS rating_status,
+                       CASE
+                           WHEN NOT bb.rating_has_any THEN 0.00
+                           WHEN bb.rating_has_pending THEN NULL
+                           ELSE ROUND(bb.rating_applied_sum, 2)
+                       END AS rating_delta
+                FROM booking_base bb
+                WHERE bb.assignment_id::text = %s
+                LIMIT 1
+                """
+            )
+            try:
+                UUID(str(booking_id))
+            except (ValueError, TypeError, AttributeError):
+                return None
+            row = connection.execute(query, (performer_ids, booking_id)).fetchone()
+            return self._history_row_to_dict(row) if row is not None else None
+
+    def get_booking_events(self, booking_id: str) -> list[dict[str, Any]]:
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT event_type, occurred_at, metadata
+                FROM booking_events
+                WHERE assignment_id = %s::uuid
+                  AND event_type IN ('booked', 'started', 'completed', 'cancelled')
+                ORDER BY occurred_at, id
+                """,
+                (booking_id,),
+            ).fetchall()
+            return [
+                {
+                    "type": row["event_type"],
+                    "occurred_at": row["occurred_at"],
+                    "metadata": row["metadata"] or {},
+                }
+                for row in rows
+            ]
+
+    # ------------------------------------------------------------------
+    # Expired offer sweep
+    # ------------------------------------------------------------------
+    OFFER_SWEEP_LOCK_KEY = 1330528567
+
+    def _sweep_expired_offers_batch(
+        self,
+        *,
+        moment: datetime,
+        limit: int,
+        cursor_expires_at: datetime | None = None,
+        cursor_offer_id: str | None = None,
+    ) -> tuple[int, int, int, datetime | None, str | None]:
+        expired = 0
+        failed = 0
+        row_count = 0
+        last_expires_at: datetime | None = None
+        last_offer_id: str | None = None
+        expired_campaign_ids: set[str] = set()
+        with self.connection() as connection:
+            params: list[Any] = [moment]
+            cursor_sql = ""
+            if cursor_expires_at is not None and cursor_offer_id is not None:
+                cursor_sql = " AND (o.expires_at, o.id) > (%s, %s)"
+                params.extend([cursor_expires_at, cursor_offer_id])
+            params.append(limit)
+            rows = connection.execute(
+                f"""
+                SELECT o.*,
+                       (SELECT p.person_id FROM performers p WHERE p.id = o.performer_id) AS performer_person_id
+                FROM shift_offers o
+                WHERE o.status IN ('sent', 'viewed')
+                  AND o.expires_at <= %s
+                  {cursor_sql}
+                ORDER BY o.expires_at, o.id
+                LIMIT %s
+                FOR UPDATE OF o SKIP LOCKED
+                """,
+                params,
+            ).fetchall()
+            row_count = len(rows)
+            for raw in rows:
+                offer = normalize_row(raw)
+                assert offer is not None
+                last_expires_at = offer.get("expires_at")
+                last_offer_id = str(offer["id"])
+                try:
+                    with connection.transaction():
+                        updated = connection.execute(
+                            """
+                            UPDATE shift_offers
+                            SET status = 'expired', responded_at = %s
+                            WHERE id = %s AND status IN ('sent', 'viewed')
+                            RETURNING id
+                            """,
+                            (moment, offer["id"]),
+                        ).fetchone()
+                        if updated is None:
+                            continue
+                        event_id = str(uuid4())
+                        self._emit_events(
+                            connection,
+                            [{
+                                "topic": outbox_module.TOPIC_OFFER,
+                                "aggregate_type": "offer",
+                                "aggregate_id": str(offer["id"]),
+                                "event_type": "operations.offer.lost",
+                                "event_id": event_id,
+                                "payload": {
+                                    "offer_id": str(offer["id"]),
+                                    "shift_id": str(offer["shift_id"]),
+                                    "performer_id": str(offer["performer_id"]),
+                                    "responded_at": utc_iso(moment),
+                                    "reason": "expired",
+                                },
+                                "person_id": offer.get("performer_person_id"),
+                                "assignment_id": None,
+                                "occurred_at": moment,
+                                "current_version": offer.get("version"),
+                                "mirror": "offer",
+                            }],
+                        )
+                    expired += 1
+                    expired_campaign_ids.add(str(offer["campaign_id"]))
+                    metrics.record_offer_sweep_expired(1)
+                    logger.info(
+                        "Expired offer swept",
+                        extra={
+                            "offer_id": str(offer["id"]),
+                            "shift_id": str(offer["shift_id"]),
+                            "event_id": event_id,
+                            "result": "expired",
+                        },
+                    )
+                except Exception:
+                    failed += 1
+                    metrics.record_offer_sweep("failed")
+                    logger.exception(
+                        "Failed to sweep expired offer",
+                        extra={
+                            "offer_id": str(offer["id"]),
+                            "shift_id": str(offer["shift_id"]),
+                            "result": "failed",
+                            "error_code": "offer_sweep_row_failed",
+                            "alert": "offer_sweep_failed",
+                        },
+                    )
+            if expired_campaign_ids:
+                connection.execute(
+                    """
+                    UPDATE offer_campaigns c
+                    SET status = 'closed'
+                    WHERE c.id = ANY(%s)
+                      AND c.status = 'sent'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM shift_offers o
+                          WHERE o.campaign_id = c.id
+                            AND o.status IN ('sent', 'viewed')
+                      )
+                    """,
+                    (list(expired_campaign_ids),),
+                )
+        return expired, failed, row_count, last_expires_at, last_offer_id
+
+    def sweep_expired_offers_once(
+        self,
+        *,
+        now: datetime | None = None,
+        batch_size: int | None = None,
+    ) -> int:
+        limit = int(batch_size or settings.offer_sweep_batch_size or 100)
+        moment = now or utcnow()
+        expired, _failed, _count, _last_at, _last_id = self._sweep_expired_offers_batch(
+            moment=moment, limit=limit
+        )
+        return expired
+
+    def sweep_expired_offers(
+        self,
+        *,
+        now: datetime | None = None,
+        batch_size: int | None = None,
+        stop_event: Any = None,
+        use_lock: bool = True,
+    ) -> int:
+        limit = int(batch_size or settings.offer_sweep_batch_size or 100)
+        moment = now or utcnow()
+        lock_connection = None
+        locked = False
+        total = 0
+        if use_lock:
+            lock_connection = psycopg.connect(
+                settings.database_url, row_factory=dict_row, autocommit=True
+            )
+            try:
+                locked = bool(
+                    lock_connection.execute(
+                        "SELECT pg_try_advisory_lock(%s) AS locked",
+                        (self.OFFER_SWEEP_LOCK_KEY,),
+                    ).fetchone()["locked"]
+                )
+            except Exception:
+                lock_connection.close()
+                raise
+            if not locked:
+                lock_connection.close()
+                metrics.record_offer_sweep("locked")
+                return 0
+        cursor_expires_at: datetime | None = None
+        cursor_offer_id: str | None = None
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                try:
+                    expired, _failed, row_count, last_expires_at, last_offer_id = (
+                        self._sweep_expired_offers_batch(
+                            moment=moment,
+                            limit=limit,
+                            cursor_expires_at=cursor_expires_at,
+                            cursor_offer_id=cursor_offer_id,
+                        )
+                    )
+                except Exception:
+                    metrics.record_offer_sweep("failed")
+                    logger.exception(
+                        "Offer sweep batch failed",
+                        extra={"result": "failed", "error_code": "offer_sweep_batch_failed", "alert": "offer_sweep_failed"},
+                    )
+                    break
+                total += expired
+                if row_count < limit or last_expires_at is None or last_offer_id is None:
+                    break
+                cursor_expires_at = last_expires_at
+                cursor_offer_id = last_offer_id
+            metrics.record_offer_sweep("ok")
+        finally:
+            if lock_connection is not None:
+                try:
+                    if locked:
+                        lock_connection.execute(
+                            "SELECT pg_advisory_unlock(%s)", (self.OFFER_SWEEP_LOCK_KEY,)
+                        )
+                except Exception:
+                    pass
+                finally:
+                    lock_connection.close()
+        return total
 
     def summary(self) -> dict[str, int]:
         with self.connection() as connection:

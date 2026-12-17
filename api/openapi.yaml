@@ -1229,6 +1229,129 @@ paths:
       x-auth-mode: performer_jwt
       x-required-roles:
       - performer
+  /v1/bookings:
+    get:
+      operationId: oms5ListBookings
+      summary: OMS5 list performer booking history
+      parameters:
+      - name: status
+        in: query
+        required: false
+        style: form
+        explode: true
+        schema:
+          type: array
+          items:
+            type: string
+            enum:
+            - booked
+            - completed
+            - cancelled
+      - name: starts_at_from
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: starts_at_to
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date-time
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 20
+      - name: order
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - asc
+          - desc
+          default: desc
+      responses:
+        '200':
+          description: Booking history page
+          headers:
+            X-Next-Cursor:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingHistoryList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+      x-required-roles:
+      - performer
+  /v1/bookings/{bookingId}:
+    get:
+      operationId: oms5GetBooking
+      summary: OMS5 get performer booking history detail
+      parameters:
+      - name: bookingId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Booking history detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingHistoryDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: booking_not_found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+      - bearerAuth: []
+      tags:
+      - scheduling
+      x-oms-owner: OMS5
+      x-oms-api-family: scheduling
+      x-oms-plane: public
+      x-auth-mode: performer_jwt
+      x-required-roles:
+      - performer
   /v1/shifts/{shiftId}/absence-decisions:
     post:
       operationId: oms5DecideShiftAbsence
@@ -2825,6 +2948,263 @@ components:
               type: string
         rating_impact:
           $ref: '#/components/schemas/BookingRatingImpact'
+    BookingHistoryList:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BookingHistoryItem'
+    BookingHistoryItem:
+      type: object
+      required:
+      - booking_id
+      - shift_id
+      - status
+      - starts_at
+      - ends_at
+      - timezone
+      - client
+      - location
+      - pay
+      - booked_at
+      - completed_at
+      - cancelled_at
+      - cancel_reason_code
+      - cancel_initiator
+      - rating_delta
+      - rating_status
+      - timesheet
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+        shift_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - booked
+          - completed
+          - cancelled
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+        client:
+          type: object
+          properties:
+            name:
+              type:
+              - string
+              - 'null'
+            object_name:
+              type:
+              - string
+              - 'null'
+        location:
+          type: object
+          properties:
+            address:
+              type:
+              - string
+              - 'null'
+            city:
+              type:
+              - string
+              - 'null'
+        pay:
+          $ref: '#/components/schemas/CatalogPay'
+        booked_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        completed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        cancelled_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        cancel_reason_code:
+          type:
+          - string
+          - 'null'
+        cancel_initiator:
+          type:
+          - string
+          - 'null'
+          enum:
+          - performer
+          - operator
+          - client
+          - system
+          - null
+        rating_delta:
+          type:
+          - number
+          - 'null'
+        rating_status:
+          type: string
+          enum:
+          - none
+          - pending
+          - applied
+        timesheet:
+          oneOf:
+          - $ref: '#/components/schemas/BookingHistoryTimesheet'
+          - type: 'null'
+    BookingHistoryTimesheet:
+      type: object
+      required:
+      - status
+      - hours
+      properties:
+        status:
+          type: string
+        hours:
+          type: number
+    BookingHistoryEvent:
+      type: object
+      required:
+      - type
+      - occurred_at
+      - metadata
+      properties:
+        type:
+          type: string
+          enum:
+          - booked
+          - started
+          - completed
+          - cancelled
+        occurred_at:
+          type: string
+          format: date-time
+        metadata:
+          type: object
+          additionalProperties: true
+    BookingHistoryDetail:
+      allOf:
+      - $ref: '#/components/schemas/BookingHistoryItem'
+      - type: object
+        required:
+        - shift
+        - events
+        properties:
+          shift:
+            type: object
+            properties:
+              shift_id:
+                type: string
+                format: uuid
+              status:
+                type: string
+              starts_at:
+                type: string
+                format: date-time
+              ends_at:
+                type: string
+                format: date-time
+              timezone:
+                type: string
+              description:
+                type:
+                - string
+                - 'null'
+              on_site_contact:
+                type:
+                - string
+                - 'null'
+          events:
+            type: array
+            items:
+              $ref: '#/components/schemas/BookingHistoryEvent'
+    InternalShiftRead:
+      type: object
+      required:
+      - id
+      - client_id
+      - starts_at
+      - ends_at
+      - status
+      - created_at
+      - updated_at
+      properties:
+        id:
+          type: string
+        client_id:
+          type: string
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+        location:
+          type:
+          - string
+          - 'null'
+        assigned_performer_id:
+          type:
+          - string
+          - 'null'
+        assigned_person_id:
+          type:
+          - string
+          - 'null'
+          pattern: ^[0-9]+$
+        assigned_display_name:
+          type:
+          - string
+          - 'null'
+        close_reason:
+          type:
+          - string
+          - 'null'
+        failure_reason:
+          type:
+          - string
+          - 'null'
+        payable_id:
+          type:
+          - string
+          - 'null'
+        payable_amount:
+          type:
+          - string
+          - 'null'
+        payable_currency:
+          type:
+          - string
+          - 'null'
+        payable_status:
+          type:
+          - string
+          - 'null'
+        payable_reason:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     AbsenceDecisionRequest:
       type: object
       additionalProperties: false
