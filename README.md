@@ -444,6 +444,9 @@ Consumer-ы должны выполнять идемпотентность по 
 | `OFFER_SWEEP_INTERVAL_SECONDS` | `60` | Интервал фонового sweep просроченных офферов |
 | `OFFER_SWEEP_BATCH_SIZE` | `100` | Размер пачки sweep офферов |
 | `BOOKING_HISTORY_MAX_RANGE_DAYS` | `366` | Максимальный диапазон `starts_at_from`/`starts_at_to` в истории броней |
+| `OFFER_LINK_BASE_URL` | `https://pwa.oms.test/shift-offers#` | Базовый адрес страницы PWA для capability URL; значение должно заканчиваться на `#` |
+
+В `k8s/configmap.yaml` задан адрес kind. Для staging используйте `https://pwa.stg.oms.it-spectr.com/shift-offers#`, для production — `https://pwa.oms.it-spectr.com/shift-offers#`. OMS5 добавляет к базе `/v1/shift-offers/{token}`; kind-ссылка имеет вид `https://pwa.oms.test/shift-offers#/v1/shift-offers/{token}`. `OFFER_LINK_BASE_URL` OMS4 остаётся на API origin.
 
 ## Локальный запуск
 
