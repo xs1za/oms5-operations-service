@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oms5-config
+  namespace: oms
+data:
+  SERVICE_NAME: OMS5
+  ROOT_PATH: /oms5
+  KAFKA_BOOTSTRAP_SERVERS: kafka.oms.svc.cluster.local:9092
+  OMS1_AUTH_BASE_URL: http://oms1.oms.svc.cluster.local
+  OMS1_JWKS_URL: http://oms1.oms.svc.cluster.local/.well-known/jwks.json
+  JWT_ISSUER: urn:it-spectr:oms1
+  JWT_AUDIENCE: oms-api
+  SERVICE_CLIENT_ID: OMS5
+  ENABLE_FUNNEL_OUTBOX: "true"
+  OMS2_INTERNAL_BASE_URL: http://oms2.oms.svc.cluster.local
+  OUTBOX_BATCH_SIZE: "100"
+  OUTBOX_MAX_ATTEMPTS: "10"
+  OUTBOX_POLL_INTERVAL: "1.0"
+  OFFER_URL_RETENTION_DAYS: "7"
+  OFFER_LINK_BASE_URL: https://pwa.oms.it-spectr.com/shift-offers#
+  RATING_PROJECTION_GROUP_ID: oms5.rating-projection
+  PERSON_CONSUMER_MAX_ATTEMPTS: "5"
+  OFFER_SWEEP_INTERVAL_SECONDS: "60"
+  OFFER_SWEEP_BATCH_SIZE: "100"
+  BOOKING_HISTORY_MAX_RANGE_DAYS: "366"

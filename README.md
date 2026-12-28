@@ -446,7 +446,15 @@ Consumer-ы должны выполнять идемпотентность по 
 | `BOOKING_HISTORY_MAX_RANGE_DAYS` | `366` | Максимальный диапазон `starts_at_from`/`starts_at_to` в истории броней |
 | `OFFER_LINK_BASE_URL` | `https://pwa.oms.test/shift-offers#` | Базовый адрес страницы PWA для capability URL; значение должно заканчиваться на `#` |
 
-В `k8s/configmap.yaml` задан адрес kind. Для staging используйте `https://pwa.stg.oms.it-spectr.com/shift-offers#`, для production — `https://pwa.oms.it-spectr.com/shift-offers#`. OMS5 добавляет к базе `/v1/shift-offers/{token}`; kind-ссылка имеет вид `https://pwa.oms.test/shift-offers#/v1/shift-offers/{token}`. `OFFER_LINK_BASE_URL` OMS4 остаётся на API origin.
+`k8s/configmap.yaml` содержит значение kind. Для staging и production отдельно лежат overlays, которые отличаются от базового ConfigMap только значением `OFFER_LINK_BASE_URL`:
+
+| Среда | ConfigMap | `OFFER_LINK_BASE_URL` | Итоговая capability-ссылка |
+| --- | --- | --- | --- |
+| kind | `k8s/configmap.yaml` | `https://pwa.oms.test/shift-offers#` | `https://pwa.oms.test/shift-offers#/v1/shift-offers/{token}` |
+| staging | `k8s/overlays/staging/configmap.yaml` | `https://pwa.stg.oms.it-spectr.com/shift-offers#` | `https://pwa.stg.oms.it-spectr.com/shift-offers#/v1/shift-offers/{token}` |
+| production | `k8s/overlays/production/configmap.yaml` | `https://pwa.oms.it-spectr.com/shift-offers#` | `https://pwa.oms.it-spectr.com/shift-offers#/v1/shift-offers/{token}` |
+
+OMS5 не меняет генератор: он добавляет к `OFFER_LINK_BASE_URL` путь `/v1/shift-offers/{token}`, поэтому base URL заканчивается на `#`, а `token` остаётся во fragment и не отправляется в HTTP-запросе документа. Для staging и production применяйте соответствующий overlay ConfigMap вместо базового: `kubectl apply -f k8s/overlays/staging/configmap.yaml` или `kubectl apply -f k8s/overlays/production/configmap.yaml`. `OFFER_LINK_BASE_URL` OMS4 остаётся на API origin и этой задачей не меняется.
 
 ## Локальный запуск
 
@@ -493,6 +501,9 @@ docker run --rm -p 8005:8000 oms5:latest
 ```bash
 kubectl apply -f ../platform/k8s/namespace.yaml
 kubectl apply -f k8s/
+# Для staging/production примените соответствующий overlay ConfigMap вместо k8s/configmap.yaml:
+# kubectl apply -f k8s/overlays/staging/configmap.yaml
+# kubectl apply -f k8s/overlays/production/configmap.yaml
 kubectl -n oms port-forward svc/oms5 8005:80
 ```
 
